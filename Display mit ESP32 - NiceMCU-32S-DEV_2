@@ -2,6 +2,9 @@
 // YouTube: https://www.youtube.com/@SergejKolmogorov
 // Code is free to use after subscribing my channel =)
 
+//originaler factory code:
+//https://github.com/NiceMCU-01/NiceMCU-32S-DEV_2.8IPS/tree/main
+
 //In Windows cmd:
 //pip install platformio
 //pio --version
