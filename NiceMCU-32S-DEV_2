@@ -1,0 +1,483 @@
+// created by Sergej Kolmogorov, Instagram: https://www.instagram.com/sergej.kolmogorov/
+// YouTube: https://www.youtube.com/@SergejKolmogorov
+// Code is free to use after subscribing my channel =)
+
+//In Windows cmd:
+//pip install platformio
+//pio --version
+
+//In ArduinoIDE:
+//Select Board: ESP32 Dev Module (Install first ESP32 Modules from bibliothek)
+//Select Port: COM3 (check first in cmd: pio device list)
+//Über den Bibliotheksverwalter installieren: Adafruit ST7735 and ST7789 Library und Adafruit GFX Library
+
+// GUI-Test für NiceMCU-32S-DEV_2.8IPS
+// ESP32 + ST7789 (240x320, SPI) + CST816D Touch (I2C)
+// Helligkeitsregler, Hell/Dunkel-Theme, QR-Code-Bildschirm,
+// Wischen zwischen den Bildschirmen mit Mitlauf-Animation
+
+#include <SPI.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7789.h>
+#include "qrcode.h"     // QR-Generator aus dem ESP32-SDK (keine Zusatzbibliothek)
+
+// ---------- Pins laut NiceMCU board_config.h ----------
+#define PIN_MOSI   13
+#define PIN_SCLK   14
+#define PIN_CS     15
+#define PIN_DC     12
+#define PIN_RST     2   // gemeinsamer Reset für Display + Touch
+#define PIN_BL     25   // Backlight (active-low MOSFET)
+#define PIN_SDA    33
+#define PIN_SCL    32
+#define PIN_TINT   36
+#define TOUCH_ADDR 0x15
+
+#define BL_ACTIVE_LOW 1
+
+// ---------- PWM für Backlight ----------
+#define BL_PWM_FREQ  5000
+#define BL_PWM_RES   8          // 0..255
+#define BL_MIN       10         // minimale Helligkeit, damit nie ganz schwarz
+#define BL_CHANNEL   0          // nur für ESP32-Core 2.x
+
+// ---------- Ausrichtung ----------
+#define DISPLAY_ROTATION 2   // 0 = Hochformat, 2 = Hochformat 180° gedreht
+#define TOUCH_FLIP_180   0   // 1 = Touch-Koordinaten um 180° drehen
+
+#define SCREEN_W 240
+#define SCREEN_H 320
+
+// ---------- Gesten ----------
+#define SWIPE_START    12   // ab so vielen Pixeln seitlicher Bewegung gilt es als Wischen
+#define RELEASE_COUNT   3   // so viele Leer-Lesungen hintereinander = Finger losgelassen
+#define BAND_H         40   // Höhe eines Render-Streifens (240 x 40 x 2 Byte = 19,2 KB)
+
+// ---------- QR-Code ----------
+const char* QR_URL = "https://youtube.com/@sergejkolmogorov";
+#define QR_MAX 41                 // max. Modulgröße (Version 6)
+uint8_t qrMatrix[QR_MAX * QR_MAX];
+int qrSize = 0;
+
+SPIClass hspi(HSPI);
+Adafruit_ST7789 tft(&hspi, PIN_CS, PIN_DC, PIN_RST);
+
+GFXcanvas16 *band      = nullptr;   // Render-Streifen
+GFXcanvas1  *drawLayer = nullptr;   // gespeicherte Zeichnung (1 Bit pro Pixel)
+
+// ---------- Themes ----------
+struct Theme {
+  uint16_t bg;          // Hintergrund
+  uint16_t fg;          // Text / QR-Code
+  uint16_t dim;         // dezenter Text
+  uint16_t panel;       // Tastenfläche
+  uint16_t coord;       // Koordinatenanzeige
+  uint16_t draw;        // Zeichenfarbe
+  uint16_t sliderEmpty; // leerer Teil des Reglers
+  uint16_t backBtn;     // Zurück-Taste Füllung
+  uint16_t backBorder;  // Zurück-Taste Umrandung
+};
+
+const Theme THEME_DARK  = { ST77XX_BLACK, ST77XX_WHITE, 0x7BEF, 0x2104,
+                            ST77XX_YELLOW, ST77XX_CYAN, 0x2104, 0x4208, 0x4208 };
+const Theme THEME_LIGHT = { ST77XX_WHITE, ST77XX_BLACK, 0x8410, 0xDEFB,
+                            0x0010, ST77XX_MAGENTA, 0xC618, 0xEF7D, ST77XX_BLACK };
+
+// ---------- Zustand ----------
+enum Screen  { SCREEN_MAIN, SCREEN_QR };
+enum Gesture { G_NONE, G_DRAW, G_SLIDER, G_PENDING, G_SWIPE };
+
+Screen  currentScreen = SCREEN_MAIN;
+Gesture gesture = G_NONE;
+
+int viewPos   = 0;      // 0 = Hauptbildschirm, 240 = QR-Bildschirm, dazwischen = Übergang
+int swipeBase = 0;
+int startX = 0, startY = 0;
+int lastX = 0, lastY = 0;
+int releaseCount = 0;
+
+int coordX = 0, coordY = 0;
+
+// ---------- GUI-Elemente ----------
+struct Button { int x, y, w, h; };
+Button btn     = {40, 226, 160, 40};   // AN/AUS
+Button btnQR   = {10, 274, 220, 42};   // "Hier ist mehr"
+Button btnBack = {40, 268, 160, 42};   // Zurück (QR-Bildschirm)
+
+bool btnState = false;                 // false = AUS = dunkel, true = AN = hell
+
+const int DRAW_X = 10, DRAW_Y = 110, DRAW_W = 220, DRAW_H = 70;
+
+// Schieberegler Helligkeit
+const int SL_X = 20, SL_Y = 200, SL_W = 200, SL_H = 18;
+int brightness = 255;          // 0..255
+
+const Theme& theme() { return btnState ? THEME_LIGHT : THEME_DARK; }
+
+// ---------- QR-Code erzeugen ----------
+void qrCapture(esp_qrcode_handle_t qr) {
+  int s = esp_qrcode_get_size(qr);
+  if (s > QR_MAX) { qrSize = 0; return; }
+  qrSize = s;
+  for (int y = 0; y < s; y++)
+    for (int x = 0; x < s; x++)
+      qrMatrix[y * s + x] = esp_qrcode_get_module(qr, x, y) ? 1 : 0;
+}
+
+bool generateQR(const char* text) {
+  esp_qrcode_config_t cfg = {};
+  cfg.display_func       = qrCapture;
+  cfg.max_qrcode_version = 6;
+  cfg.qrcode_ecc_level   = ESP_QRCODE_ECC_MED;
+  qrSize = 0;
+  return esp_qrcode_generate(&cfg, text) == ESP_OK && qrSize > 0;
+}
+
+void drawQR(Adafruit_GFX &g, int x0, int y0, int scale, uint16_t fg, uint16_t bg) {
+  if (qrSize == 0) return;
+  g.fillRect(x0, y0, qrSize * scale, qrSize * scale, bg);
+  for (int y = 0; y < qrSize; y++)
+    for (int x = 0; x < qrSize; x++)
+      if (qrMatrix[y * qrSize + x])
+        g.fillRect(x0 + x * scale, y0 + y * scale, scale, scale, fg);
+}
+
+// ---------- Backlight ----------
+void backlightInit() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(PIN_BL, BL_PWM_FREQ, BL_PWM_RES);
+#else
+  ledcSetup(BL_CHANNEL, BL_PWM_FREQ, BL_PWM_RES);
+  ledcAttachPin(PIN_BL, BL_CHANNEL);
+#endif
+}
+
+void setBacklight(int level) {
+  level = constrain(level, 0, 255);
+  int duty = BL_ACTIVE_LOW ? (255 - level) : level;
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(PIN_BL, duty);
+#else
+  ledcWrite(BL_CHANNEL, duty);
+#endif
+}
+
+// ---------- Touch auslesen ----------
+bool readTouch(int &x, int &y) {
+  Wire.beginTransmission(TOUCH_ADDR);
+  Wire.write(0x02);                          // ab Register "Anzahl Finger"
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)TOUCH_ADDR, (uint8_t)5) != 5) return false;
+
+  uint8_t fingers = Wire.read();
+  uint8_t xh = Wire.read(), xl = Wire.read();
+  uint8_t yh = Wire.read(), yl = Wire.read();
+  if ((fingers & 0x0F) == 0) return false;
+
+  x = ((xh & 0x0F) << 8) | xl;
+  y = ((yh & 0x0F) << 8) | yl;
+
+#if TOUCH_FLIP_180
+  x = (SCREEN_W - 1) - x;
+  y = (SCREEN_H - 1) - y;
+#endif
+
+  x = constrain(x, 0, SCREEN_W - 1);
+  y = constrain(y, 0, SCREEN_H - 1);
+  return true;
+}
+
+// ---------- Trefferflächen ----------
+bool inRect(const Button &b, int x, int y) {
+  return x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h;
+}
+
+// Taste am unteren Rand: volle Breite, von knapp über der Taste bis Bildschirmende
+bool inBottomZone(const Button &b, int x, int y) {
+  return y >= b.y - 6 && y < SCREEN_H && x >= 0 && x < SCREEN_W;
+}
+
+bool inDrawArea(int x, int y) {
+  return x > DRAW_X + 2 && x < DRAW_X + DRAW_W - 2 &&
+         y > DRAW_Y + 2 && y < DRAW_Y + DRAW_H - 2;
+}
+
+bool inSlider(int x, int y) {
+  return x >= SL_X - 10 && x < SL_X + SL_W + 10 &&
+         y >= SL_Y - 10 && y < SL_Y + SL_H + 4;
+}
+
+// ---------- Hilfsfunktionen ----------
+void printCentered(Adafruit_GFX &g, const char* text, int cx, int y, uint8_t size, uint16_t color) {
+  int16_t bx, by; uint16_t bw, bh;
+  g.setTextWrap(false);
+  g.setTextSize(size);
+  g.getTextBounds(text, 0, 0, &bx, &by, &bw, &bh);
+  g.setTextColor(color);
+  g.setCursor(cx - bw / 2, y);
+  g.print(text);
+}
+
+// ---------- Teile des Hauptbildschirms (ox/oy = Verschiebung) ----------
+void partCoords(Adafruit_GFX &g, int ox, int oy) {
+  const Theme &t = theme();
+  g.fillRect(ox, oy + 85, SCREEN_W, 20, t.bg);
+  g.setTextSize(2);
+  g.setTextColor(t.coord);
+  g.setCursor(ox + 10, oy + 87);
+  g.printf("X:%3d  Y:%3d", coordX, coordY);
+}
+
+void partDrawArea(Adafruit_GFX &g, int ox, int oy) {
+  const Theme &t = theme();
+  g.fillRect(ox + DRAW_X, oy + DRAW_Y, DRAW_W, DRAW_H, t.bg);
+  g.drawRect(ox + DRAW_X, oy + DRAW_Y, DRAW_W, DRAW_H, t.fg);
+  g.setTextSize(1);
+  g.setTextColor(t.dim);
+  g.setCursor(ox + DRAW_X + 4, oy + DRAW_Y + 4);
+  g.print("Zeichenfeld");
+  g.drawBitmap(ox + DRAW_X, oy + DRAW_Y, drawLayer->getBuffer(), DRAW_W, DRAW_H, t.draw);
+}
+
+void partSlider(Adafruit_GFX &g, int ox, int oy) {
+  const Theme &t = theme();
+  g.fillRect(ox, oy + SL_Y - 14, SCREEN_W, 12, t.bg);
+  g.setTextSize(1);
+  g.setTextColor(t.fg);
+  g.setCursor(ox + SL_X, oy + SL_Y - 12);
+  g.printf("Helligkeit: %3d %%", (brightness * 100 + 127) / 255);
+
+  int fill = map(brightness, 0, 255, 0, SL_W - 4);
+  g.drawRect(ox + SL_X, oy + SL_Y, SL_W, SL_H, t.fg);
+  g.fillRect(ox + SL_X + 2, oy + SL_Y + 2, fill, SL_H - 4, ST77XX_ORANGE);
+  g.fillRect(ox + SL_X + 2 + fill, oy + SL_Y + 2, (SL_W - 4) - fill, SL_H - 4, t.sliderEmpty);
+}
+
+void partButton(Adafruit_GFX &g, int ox, int oy) {
+  uint16_t col = btnState ? ST77XX_GREEN : ST77XX_RED;
+  g.fillRoundRect(ox + btn.x, oy + btn.y, btn.w, btn.h, 8, col);
+  g.drawRoundRect(ox + btn.x, oy + btn.y, btn.w, btn.h, 8, theme().fg);
+  printCentered(g, btnState ? "AN" : "AUS", ox + btn.x + btn.w / 2, oy + btn.y + 13, 2, ST77XX_BLACK);
+}
+
+void partQRButton(Adafruit_GFX &g, int ox, int oy) {
+  const Theme &t = theme();
+  g.fillRoundRect(ox + btnQR.x, oy + btnQR.y, btnQR.w, btnQR.h, 8, t.panel);
+  g.drawRoundRect(ox + btnQR.x, oy + btnQR.y, btnQR.w, btnQR.h, 8, t.fg);
+  int iconY = btnQR.y + (btnQR.h - qrSize) / 2;
+  drawQR(g, ox + btnQR.x + 10, oy + iconY, 1, t.fg, t.panel);
+  g.setTextSize(2);
+  g.setTextColor(t.fg);
+  g.setCursor(ox + btnQR.x + 10 + qrSize + 14, oy + btnQR.y + 14);
+  g.print("Hier ist mehr");
+}
+
+// ---------- Komplette Bildschirme ----------
+void renderMain(Adafruit_GFX &g, int ox, int oy) {
+  const Theme &t = theme();
+  g.setTextWrap(false);                       // kein Umbruch am Rand -> Text wird abgeschnitten
+  g.fillRect(ox, oy, SCREEN_W, SCREEN_H, t.bg);
+
+  // Kopfzeile
+  g.fillRect(ox, oy, SCREEN_W, 36, ST77XX_BLUE);
+  g.setTextColor(ST77XX_WHITE);
+  g.setTextSize(2);
+  g.setCursor(ox + 10, oy + 10);
+  g.print("NiceMCU-32S-DEV_2");
+
+  // Farbbalken: R / G / B / Weiss
+  g.fillRect(ox + 0,   oy + 42, 60, 36, ST77XX_RED);
+  g.fillRect(ox + 60,  oy + 42, 60, 36, ST77XX_GREEN);
+  g.fillRect(ox + 120, oy + 42, 60, 36, ST77XX_BLUE);
+  g.fillRect(ox + 180, oy + 42, 60, 36, ST77XX_WHITE);
+  if (btnState) g.drawRect(ox + 180, oy + 42, 60, 36, ST77XX_BLACK);
+
+  partCoords(g, ox, oy);
+  partDrawArea(g, ox, oy);
+  partSlider(g, ox, oy);
+  partButton(g, ox, oy);
+  partQRButton(g, ox, oy);
+}
+
+void renderQR(Adafruit_GFX &g, int ox, int oy) {
+  const Theme &t = theme();
+  g.setTextWrap(false);                       // kein Umbruch am Rand -> Text wird abgeschnitten
+  g.fillRect(ox, oy, SCREEN_W, SCREEN_H, t.bg);
+
+  if (qrSize == 0) {
+    printCentered(g, "QR-Fehler", ox + SCREEN_W / 2, oy + 120, 2, ST77XX_RED);
+  } else {
+    int scale = (SCREEN_W - 2 * 16) / qrSize;     // Ruhezone links/rechts
+    int qrPx  = qrSize * scale;
+    drawQR(g, ox + (SCREEN_W - qrPx) / 2, oy + 24, scale, t.fg, t.bg);
+  }
+
+  // Zurück-Taste
+  g.fillRoundRect(ox + btnBack.x, oy + btnBack.y, btnBack.w, btnBack.h, 8, t.backBtn);
+  g.drawRoundRect(ox + btnBack.x, oy + btnBack.y, btnBack.w, btnBack.h, 8, t.backBorder);
+  g.cp437(true);
+  printCentered(g, "< Zur\x81" "ck", ox + btnBack.x + btnBack.w / 2, oy + btnBack.y + 14, 2, t.fg);
+  g.cp437(false);
+}
+
+// Ganzes Bild in Streifen aufbauen: pos = 0 (Haupt) ... 240 (QR)
+void renderFrame(int pos) {
+  for (int by = 0; by < SCREEN_H; by += BAND_H) {
+    if (pos < SCREEN_W) renderMain(*band, -pos, -by);
+    if (pos > 0)        renderQR(*band, SCREEN_W - pos, -by);
+    tft.drawRGBBitmap(0, by, band->getBuffer(), SCREEN_W, BAND_H);
+  }
+  viewPos = pos;
+}
+
+// Animiert zum Ziel gleiten (0 = Haupt, 240 = QR)
+void animateTo(int target) {
+  int pos = viewPos;
+  while (pos != target) {
+    int d = target - pos;
+    int step = max(12, abs(d) / 3);
+    if (abs(d) <= step) pos = target;
+    else                pos += (d > 0 ? step : -step);
+    renderFrame(pos);
+  }
+  currentScreen = (target == 0) ? SCREEN_MAIN : SCREEN_QR;
+}
+
+// ---------- Direkte Aktualisierungen auf dem Hauptbildschirm ----------
+void updateCoords(int x, int y) {
+  coordX = x; coordY = y;
+  if (currentScreen == SCREEN_MAIN && viewPos == 0) partCoords(tft, 0, 0);
+}
+
+void drawDot(int x, int y) {
+  drawLayer->fillCircle(x - DRAW_X, y - DRAW_Y, 3, 1);
+  tft.fillCircle(x, y, 3, theme().draw);
+}
+
+void setBrightnessFromX(int x) {
+  int pos = constrain(x - SL_X, 0, SL_W);
+  int b = map(pos, 0, SL_W, BL_MIN, 255);
+  if (b != brightness) {
+    brightness = b;
+    setBacklight(brightness);
+    partSlider(tft, 0, 0);
+  }
+}
+
+// ---------- Loslassen auswerten ----------
+void onRelease() {
+  if (gesture == G_SWIPE) {
+    animateTo(viewPos > SCREEN_W / 2 ? SCREEN_W : 0);
+    Serial.printf("Wischen beendet -> %s\n", currentScreen == SCREEN_MAIN ? "Haupt" : "QR");
+  }
+  else if (gesture == G_PENDING) {   // Tippen
+    if (currentScreen == SCREEN_MAIN) {
+      if (inRect(btn, lastX, lastY)) {
+        btnState = !btnState;
+        drawLayer->fillScreen(0);    // Zeichenfeld leeren
+        renderFrame(0);
+        Serial.printf("Theme: %s\n", btnState ? "hell" : "dunkel");
+      }
+      else if (inBottomZone(btnQR, lastX, lastY)) {
+        animateTo(SCREEN_W);
+      }
+    } else {
+      if (inBottomZone(btnBack, lastX, lastY)) {
+        animateTo(0);
+      }
+    }
+  }
+}
+
+// ---------- Setup / Loop ----------
+void setup() {
+  Serial.begin(115200);
+
+  backlightInit();
+  setBacklight(0);              // während Init aus
+  pinMode(PIN_TINT, INPUT);
+
+  hspi.begin(PIN_SCLK, -1, PIN_MOSI, PIN_CS);
+  tft.init(SCREEN_W, SCREEN_H); // macht auch den Reset (GPIO2) -> Touch wird mit resettet
+  tft.setSPISpeed(24000000);
+  tft.setRotation(DISPLAY_ROTATION);
+  tft.setTextWrap(false);       // kein automatischer Textumbruch
+
+  delay(50);                    // Touch-Controller nach Reset hochfahren lassen
+  Wire.begin(PIN_SDA, PIN_SCL, 400000);
+
+  band      = new GFXcanvas16(SCREEN_W, BAND_H);
+  drawLayer = new GFXcanvas1(DRAW_W, DRAW_H);
+  if (!band || !band->getBuffer() || !drawLayer || !drawLayer->getBuffer()) {
+    Serial.println("Zu wenig RAM fuer Puffer!");
+    while (true) delay(1000);
+  }
+  band->setTextWrap(false);     // kein automatischer Textumbruch im Render-Streifen
+  drawLayer->fillScreen(0);
+
+  if (generateQR(QR_URL)) Serial.printf("QR-Code erzeugt: %dx%d Module\n", qrSize, qrSize);
+  else                    Serial.println("QR-Code konnte nicht erzeugt werden");
+
+  renderFrame(0);
+  setBacklight(brightness);
+
+  Serial.println("NiceMCU GUI-Test gestartet");
+}
+
+void loop() {
+  int x, y;
+  bool touched = readTouch(x, y);
+
+  if (touched) {
+    releaseCount = 0;
+    lastX = x; lastY = y;
+
+    // Neue Berührung: Geste anhand des Startpunkts festlegen
+    if (gesture == G_NONE) {
+      startX = x; startY = y;
+      if (currentScreen == SCREEN_MAIN && inDrawArea(x, y))    gesture = G_DRAW;
+      else if (currentScreen == SCREEN_MAIN && inSlider(x, y)) gesture = G_SLIDER;
+      else                                                     gesture = G_PENDING;
+    }
+
+    switch (gesture) {
+      case G_DRAW:
+        if (inDrawArea(x, y)) drawDot(x, y);
+        updateCoords(x, y);
+        break;
+
+      case G_SLIDER:
+        setBrightnessFromX(x);
+        updateCoords(x, y);
+        break;
+
+      case G_PENDING:
+        if (abs(x - startX) > SWIPE_START) {
+          gesture = G_SWIPE;
+          swipeBase = viewPos;
+        } else if (currentScreen == SCREEN_MAIN) {
+          updateCoords(x, y);
+        }
+        break;
+
+      default:
+        break;
+    }
+
+    // Bildschirm folgt dem Finger
+    if (gesture == G_SWIPE) {
+      int pos = constrain(swipeBase - (x - startX), 0, SCREEN_W);
+      if (abs(pos - viewPos) >= 3) renderFrame(pos);
+    }
+  }
+  else if (gesture != G_NONE) {
+    if (++releaseCount >= RELEASE_COUNT) {
+      onRelease();
+      gesture = G_NONE;
+      releaseCount = 0;
+    }
+  }
+
+  delay(10);
+}
