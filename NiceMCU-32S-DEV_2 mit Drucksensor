@@ -1,0 +1,392 @@
+// created by Sergej Kolmogorov, Instagram: https://www.instagram.com/sergej.kolmogorov/
+// YouTube: https://www.youtube.com/@SergejKolmogorov
+// Code is free to use after subscribing my channel =)
+
+/*
+  Druckanzeige_CYD.ino  –  Schritt 1: Druck messen und anzeigen
+  ------------------------------------------------------------------
+  Board : NiceMCU-32S-DEV_2.8IPS (ESP32, ST7789 240x320 SPI, CST816D Touch)
+  Sensor: Drucktransmitter 0,5–4,5 V -> 0–200 PSI an AIN0 eines ADS1115
+          (ADS1115 an 5 V, I2C über Pegelwandler auf 3,3 V, Stecker "I2C": IO21/IO22)
+
+  Architektur
+   - DataStore : zentrale Datensammlung (thread-sicher). Sensoren SCHREIBEN,
+                 Anzeige/Steuerung LESEN. Lesen entnimmt nichts -> beliebig viele Leser.
+   - taskSensor: Core 0, liest ADS1115, glättet (EMA), schreibt in den DataStore
+   - loop()    : Core 1, Oberfläche, liest DataStore und zeichnet
+   - später    : taskControl (Core 0) liest DataStore und schaltet Ventile (Gerüst unten)
+
+  Arduino IDE
+   - Board "ESP32 Dev Module"
+   - Bibliotheken: "Adafruit ST7735 and ST7789 Library", "Adafruit GFX Library"
+*/
+
+#include <Arduino.h>
+#include <SPI.h>
+#include <Wire.h>
+#include <math.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7789.h>
+
+// ============================ Pins Display ============================
+#define PIN_MOSI   13
+#define PIN_SCLK   14
+#define PIN_CS     15
+#define PIN_DC     12
+#define PIN_RST     2   // gemeinsamer Reset für Display + Touch
+#define PIN_BL     25   // Backlight (active-low MOSFET)
+#define BL_ON      LOW  // bleibt der Bildschirm dunkel -> HIGH
+
+#define DISPLAY_ROTATION 2   // 0 = Hochformat, 2 = Hochformat 180° gedreht
+#define SCREEN_W   240
+#define SCREEN_H   320
+#define BAND_H      40       // Render-Streifen: 240 x 40 x 2 Byte = 19,2 KB
+
+// ============================ I2C Sensor ============================
+#define I2C_SDA    21   // Stecker "I2C"
+#define I2C_SCL    22
+#define I2C_FREQ   100000   // 100 kHz, unkritisch mit Pegelwandler
+
+#define ADS_ADDR   0x48
+
+// PGA (Messbereich ADS1115): 0 = ±6,144 V | 1 = ±4,096 V | 2 = ±2,048 V
+#define ADS_PGA    0
+const float ADS_FSR[] = {6.144f, 4.096f, 2.048f};
+const float ADS_LSB   = ADS_FSR[ADS_PGA] / 32768.0f;
+// OS=1 | MUX=100 (AIN0-GND) | PGA | MODE=1 (Single-Shot) | DR=100 (128 SPS) | Komparator aus
+const uint16_t ADS_CONFIG = 0x8000 | 0x4000 | (ADS_PGA << 9) | 0x0100 | 0x0080 | 0x0003;
+
+const float DIVIDER_FACTOR = 1.0f;    // kein Spannungsteiler (ADS1115 läuft an 5 V)
+
+const float SENSOR_V_MIN   = 0.5f;
+const float SENSOR_V_MAX   = 4.5f;
+const float SENSOR_PSI_MAX = 200.0f;
+const float V_BROKEN_LOW   = 0.30f;   // darunter: Kabelbruch / Sensor fehlt
+const float V_BROKEN_HIGH  = 4.80f;   // darüber: Kurzschluss gegen Versorgung
+const float PSI_TO_BAR     = 0.0689476f;
+const float EMA_ALPHA      = 0.2f;
+
+// ============================ Timing ============================
+const uint32_t SENSOR_PERIOD_MS = 20;    // 50 Hz
+const uint32_t UI_PERIOD_MS     = 100;   // max. 10 FPS (gezeichnet wird nur bei Änderung)
+const uint32_t STALE_MS         = 500;   // älter = "keine aktuellen Daten"
+
+// ============================ Farben (RGB565) ============================
+#define C_BLACK   0x0000
+#define C_WHITE   0xFFFF
+#define C_GREY    0x8410
+#define C_HEADER  0x10A2
+#define C_GREEN   0x07E0
+#define C_ORANGE  0xFD20
+#define C_RED     0xF800
+
+// Inhalt eines Bildschirms (nur neu zeichnen, wenn sich etwas ändert).
+// Steht bewusst ganz oben: Die Arduino IDE erzeugt Funktionsprototypen
+// vor der ersten Funktion, der Typ muss dann schon bekannt sein.
+struct UiState {
+  char     value[12];
+  char     line1[24];
+  char     line2[24];
+  char     status[24];
+  uint16_t valueCol;
+  uint16_t statusCol;
+};
+
+// =================================================================
+//                       DataStore (Datensammlung)
+// =================================================================
+enum ChannelId : uint8_t {
+  CH_P1_BAR,
+  CH_P1_PSI,
+  CH_P1_VOLT,
+  // weitere Kanäle hier ergänzen, z. B. CH_P2_BAR, CH_RPM3 ...
+  CH_COUNT
+};
+
+const char* CH_NAMES[CH_COUNT] = {
+  "pressure/1.bar",
+  "pressure/1.psi",
+  "pressure/1.volt",
+};
+
+enum Quality : uint8_t { Q_NONE, Q_OK, Q_I2C_ERR, Q_RANGE };
+
+struct Sample {
+  float    value   = NAN;
+  uint32_t tsMs    = 0;
+  Quality  quality = Q_NONE;
+  uint32_t count   = 0;     // Anzahl Updates (zum Erkennen neuer Werte)
+};
+
+class DataStore {
+ public:
+  void publish(ChannelId id, float v, Quality q = Q_OK) {
+    uint32_t now = millis();
+    portENTER_CRITICAL(&mux_);
+    s_[id].value   = v;
+    s_[id].tsMs    = now;
+    s_[id].quality = q;
+    s_[id].count++;
+    portEXIT_CRITICAL(&mux_);
+  }
+  // Fehler melden, Wert und Zeitstempel bleiben (-> wird automatisch "alt")
+  void setQuality(ChannelId id, Quality q) {
+    portENTER_CRITICAL(&mux_);
+    s_[id].quality = q;
+    portEXIT_CRITICAL(&mux_);
+  }
+  Sample get(ChannelId id) {
+    portENTER_CRITICAL(&mux_);
+    Sample c = s_[id];
+    portEXIT_CRITICAL(&mux_);
+    return c;
+  }
+  static bool isFresh(const Sample& s, uint32_t maxAgeMs) {
+    return s.quality == Q_OK && (millis() - s.tsMs) <= maxAgeMs;
+  }
+
+ private:
+  Sample s_[CH_COUNT];
+  portMUX_TYPE mux_ = portMUX_INITIALIZER_UNLOCKED;
+};
+
+DataStore store;
+
+// =================================================================
+//                           ADS1115
+// =================================================================
+bool adsWriteReg(uint8_t reg, uint16_t val) {
+  Wire.beginTransmission(ADS_ADDR);
+  Wire.write(reg);
+  Wire.write((uint8_t)(val >> 8));
+  Wire.write((uint8_t)(val & 0xFF));
+  return Wire.endTransmission() == 0;
+}
+
+bool adsReadReg(uint8_t reg, uint16_t& val) {
+  Wire.beginTransmission(ADS_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission() != 0) return false;
+  if (Wire.requestFrom((uint8_t)ADS_ADDR, (uint8_t)2) != 2) return false;
+  uint8_t hi = Wire.read();
+  uint8_t lo = Wire.read();
+  val = ((uint16_t)hi << 8) | lo;
+  return true;
+}
+
+// Single-Shot starten, auf Fertig-Bit warten, Spannung an AIN0 zurückgeben
+bool adsReadVoltage(float& volt) {
+  if (!adsWriteReg(0x01, ADS_CONFIG)) return false;
+  uint32_t t0 = millis();
+  uint16_t cfg = 0;
+  do {
+    vTaskDelay(pdMS_TO_TICKS(2));
+    if (!adsReadReg(0x01, cfg)) return false;
+    if (millis() - t0 > 30) return false;      // Timeout
+  } while (!(cfg & 0x8000));                    // OS=1 -> Wandlung fertig
+  uint16_t raw;
+  if (!adsReadReg(0x00, raw)) return false;
+  volt = (int16_t)raw * ADS_LSB;
+  return true;
+}
+
+float psiFromVolt(float v) {
+  if (v <= SENSOR_V_MIN) return 0.0f;
+  if (v >= SENSOR_V_MAX) return SENSOR_PSI_MAX;
+  return (v - SENSOR_V_MIN) * (SENSOR_PSI_MAX / (SENSOR_V_MAX - SENSOR_V_MIN));
+}
+
+// =================================================================
+//                       Task: Sensor (Core 0)
+// =================================================================
+void taskSensor(void*) {
+  float ema = NAN;
+  TickType_t last = xTaskGetTickCount();
+
+  for (;;) {
+    float vAdc;
+    if (adsReadVoltage(vAdc)) {
+      float v = vAdc * DIVIDER_FACTOR;          // Spannung am Sensorausgang
+      store.publish(CH_P1_VOLT, v);
+
+      if (v < V_BROKEN_LOW || v > V_BROKEN_HIGH) {
+        store.setQuality(CH_P1_PSI, Q_RANGE);
+        store.setQuality(CH_P1_BAR, Q_RANGE);
+        ema = NAN;                              // Glättung neu starten
+      } else {
+        float psi = psiFromVolt(v);
+        ema = isnan(ema) ? psi : (1.0f - EMA_ALPHA) * ema + EMA_ALPHA * psi;
+        store.publish(CH_P1_PSI, ema);
+        store.publish(CH_P1_BAR, ema * PSI_TO_BAR);
+      }
+    } else {
+      store.setQuality(CH_P1_VOLT, Q_I2C_ERR);
+      store.setQuality(CH_P1_PSI,  Q_I2C_ERR);
+      store.setQuality(CH_P1_BAR,  Q_I2C_ERR);
+    }
+    vTaskDelayUntil(&last, pdMS_TO_TICKS(SENSOR_PERIOD_MS));
+  }
+}
+
+// =================================================================
+//            Task: Steuerung (Core 0) – Gerüst für Schritt 2
+// =================================================================
+/*
+void taskControl(void*) {
+  const float TARGET = 1.5f, HYST = 0.1f;
+  for (;;) {
+    Sample p = store.get(CH_P1_BAR);
+    if (DataStore::isFresh(p, STALE_MS)) {
+      if (p.value < TARGET)              { }  // Einlass-Puls
+      else if (p.value >= TARGET + HYST) { }  // Auslass-Puls
+    } else {
+      // Sicherer Zustand: alle Ventile zu bzw. ablassen
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+*/
+
+// =================================================================
+//                       Display / Oberfläche
+// =================================================================
+SPIClass hspi(HSPI);
+Adafruit_ST7789 tft(&hspi, PIN_CS, PIN_DC, PIN_RST);
+GFXcanvas16 band(SCREEN_W, BAND_H);
+
+UiState uiLast;
+bool uiValid = false;
+
+void textCentered(Adafruit_GFX& g, const char* s, int16_t y, uint8_t size, uint16_t col) {
+  int16_t x1, y1;
+  uint16_t w, h;
+  g.setTextSize(size);
+  g.setTextColor(col);
+  g.getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
+  g.setCursor((SCREEN_W - (int16_t)w) / 2, y);
+  g.print(s);
+}
+
+// Zeichnet den kompletten Bildschirm; oy = Versatz des aktuellen Streifens
+void drawContent(Adafruit_GFX& g, int16_t oy, const UiState& s) {
+  // Überschrift
+  g.fillRect(0, 0 + oy, SCREEN_W, 50, C_HEADER);
+  textCentered(g, "Luftdruck", 14 + oy, 3, C_WHITE);
+
+  // Hauptwert + Einheit
+  textCentered(g, s.value, 78 + oy, 7, s.valueCol);
+  textCentered(g, "bar", 148 + oy, 3, s.valueCol);
+
+  // Details
+  g.drawFastHLine(20, 190 + oy, SCREEN_W - 40, C_GREY);
+  textCentered(g, s.line1, 208 + oy, 2, C_GREY);
+  textCentered(g, s.line2, 236 + oy, 2, C_GREY);
+
+  // Status
+  g.drawFastHLine(20, 268 + oy, SCREEN_W - 40, C_GREY);
+  g.fillCircle(18, 293 + oy, 7, s.statusCol);
+  textCentered(g, s.status, 286 + oy, 2, s.statusCol);
+}
+
+void renderScreen(const UiState& s) {
+  for (int16_t by = 0; by < SCREEN_H; by += BAND_H) {
+    band.fillScreen(C_BLACK);
+    drawContent(band, -by, s);
+    tft.drawRGBBitmap(0, by, band.getBuffer(), SCREEN_W, BAND_H);
+  }
+}
+
+void updateUI() {
+  Sample bar  = store.get(CH_P1_BAR);
+  Sample psi  = store.get(CH_P1_PSI);
+  Sample volt = store.get(CH_P1_VOLT);
+
+  bool ok    = DataStore::isFresh(bar, STALE_MS);
+  bool stale = (bar.quality == Q_OK) && !ok;
+
+  UiState s;
+  memset(&s, 0, sizeof(s));
+
+  if (ok) snprintf(s.value, sizeof(s.value), "%.2f", bar.value);
+  else    strcpy(s.value, "--.--");
+  s.valueCol = ok ? C_WHITE : C_GREY;
+
+  if (ok) snprintf(s.line1, sizeof(s.line1), "%.1f PSI", psi.value);
+  else    strcpy(s.line1, "--- PSI");
+
+  if (!isnan(volt.value) && volt.quality == Q_OK)
+          snprintf(s.line2, sizeof(s.line2), "U = %.3f V", volt.value);
+  else    strcpy(s.line2, "U = --- V");
+
+  if (ok)                            { strcpy(s.status, "Sensor OK");        s.statusCol = C_GREEN;  }
+  else if (bar.quality == Q_I2C_ERR) { strcpy(s.status, "I2C Fehler (ADS)"); s.statusCol = C_RED;    }
+  else if (bar.quality == Q_RANGE)   { strcpy(s.status, "Signal ungueltig"); s.statusCol = C_RED;    }
+  else if (stale)                    { strcpy(s.status, "Keine Daten");      s.statusCol = C_ORANGE; }
+  else                               { strcpy(s.status, "Warte ...");        s.statusCol = C_ORANGE; }
+
+  if (!uiValid || memcmp(&s, &uiLast, sizeof(s)) != 0) {
+    renderScreen(s);
+    uiLast  = s;
+    uiValid = true;
+  }
+}
+
+// =================================================================
+//                           Setup / Loop
+// =================================================================
+void i2cScan() {
+  Serial.print("I2C-Scan (SDA 21 / SCL 22):");
+  bool any = false;
+  for (uint8_t a = 1; a < 127; a++) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) { Serial.printf(" 0x%02X", a); any = true; }
+  }
+  Serial.println(any ? "" : " nichts gefunden!");
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+  Serial.println("\nDruckanzeige NiceMCU startet ...");
+
+  // Display
+  pinMode(PIN_BL, OUTPUT);
+  digitalWrite(PIN_BL, !BL_ON);                  // erst aus, bis Bild steht
+  hspi.begin(PIN_SCLK, -1, PIN_MOSI, PIN_CS);
+  tft.init(SCREEN_W, SCREEN_H);
+  tft.setSPISpeed(40000000);
+  tft.setRotation(DISPLAY_ROTATION);
+  tft.fillScreen(C_BLACK);
+  band.setTextWrap(false);
+  digitalWrite(PIN_BL, BL_ON);
+
+  // Sensor-Bus
+  Wire.begin(I2C_SDA, I2C_SCL, I2C_FREQ);
+  i2cScan();
+
+  updateUI();
+
+  xTaskCreatePinnedToCore(taskSensor, "sensor", 4096, nullptr, 2, nullptr, 0);
+  // xTaskCreatePinnedToCore(taskControl, "control", 4096, nullptr, 3, nullptr, 0);
+}
+
+void loop() {
+  static uint32_t lastUi = 0, lastLog = 0;
+  uint32_t now = millis();
+
+  if (now - lastUi >= UI_PERIOD_MS) {
+    lastUi = now;
+    updateUI();
+  }
+
+  if (now - lastLog >= 1000) {
+    lastLog = now;
+    Sample b = store.get(CH_P1_BAR);
+    Sample v = store.get(CH_P1_VOLT);
+    Serial.printf("%s = %.3f (q=%d) | %s = %.3f\n",
+                  CH_NAMES[CH_P1_BAR], b.value, b.quality,
+                  CH_NAMES[CH_P1_VOLT], v.value);
+  }
+
+  delay(5);
+}
