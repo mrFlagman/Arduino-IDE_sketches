@@ -114,7 +114,13 @@ const uint32_t VENT_MAX_MS     = 60000;   // Sicherheitsgrenze, falls der Sensor
 // intern in 1/100 bar (ganzzahlig, keine Rundungsfehler)
 const int      SET_START_CBAR  = 150;     // Startwert 1,50 bar
 const int      SET_MIN_CBAR    = 0;       // 0,00 bar
-const int      SET_MAX_CBAR    = 1000;    // 10,00 bar
+const int      SET_MAX_CBAR    = 600;     // 6,00 bar
+const int      SET_WARN_CBAR   = 570;     // ab hier Soll-Zahl orange, bei SET_MAX_CBAR rot
+
+// Farbe des Ist-Werts nach Abweichung vom Soll (in Prozent des Soll-Werts)
+const float    DEV_OK_PCT      = 1.0f;    // bis 1 %  grün
+const float    DEV_WARN_PCT    = 5.0f;    // bis 5 %  orange, darüber rot
+const float    DEV_MIN_BASE    = 0.10f;   // Bezugswert bei sehr kleinem Soll (bar), sonst teilt man durch ~0
 const uint32_t SET_HOLD_MS     = 1000;    // ab so langem Halten: Schnelllauf
 const uint32_t SET_REPEAT_MS   = 60;      // Schrittabstand im Schnelllauf
 const uint32_t SET_TURBO_MS    = 3000;    // ab so langem Halten: Zehnerschritte
@@ -163,6 +169,8 @@ struct UiState {
   char    line1[28];    // PSI + Spannung
   char    status[24];
   bool    valueOk;
+  uint8_t setKind;      // Farbe Soll: 0 = normal, 1 = orange, 2 = rot
+  uint8_t devKind;      // Farbe Ist:  0 = grün, 1 = orange, 2 = rot, 3 = ungültig
   bool    autoOn;       // automatische Regelung aktiv
   bool    ventOn;       // Entschärfen läuft
   uint8_t statusKind;   // 0 = OK, 1 = Warnung, 2 = Fehler
@@ -219,6 +227,8 @@ Button btnUp    = {192, SOLL_BTN_Y, 44, 48};   // Soll-Druck erhöhen
 Button btnVent  = {4,   IST_BTN_Y,  44, 48};   // Entschärfen (Druck ablassen)
 Button btnAuto  = {192, IST_BTN_Y,  44, 48};   // automatische Regelung ein/aus
 
+#define C_ORANGE     0xFD20   // Warnfarbe Soll/Ist
+#define C_RED        0xF800   // Grenzwert / große Abweichung
 #define C_VALVE_IN   0x0560   // Taste Ventil 1 offen (grün)
 #define C_VALVE_OUT  0xC2A0   // Taste Ventil 2 offen (orange)
 Button btnBack  = {40, 268, 160, 42};   // Zurück (QR-Bildschirm)
@@ -714,7 +724,7 @@ void drawLabelRow(Adafruit_GFX& g, int ox, int y, const char* label) {
   g.print("bar");
 }
 
-// Pfeiltaste: dir = -1 (links) / +1 (rechts)
+// Taste Minus (dir = -1) / Plus (dir = +1)
 void drawArrowButton(Adafruit_GFX& g, int ox, int oy, const Button& b, int dir, bool pressed) {
   const Theme& t = theme();
   uint16_t fill = pressed ? t.border : t.panel;
@@ -723,8 +733,8 @@ void drawArrowButton(Adafruit_GFX& g, int ox, int oy, const Button& b, int dir, 
   g.drawRoundRect(ox + b.x, oy + b.y, b.w, b.h, 8, t.border);
 
   int cx = ox + b.x + b.w / 2, cy = oy + b.y + b.h / 2;
-  if (dir < 0) g.fillTriangle(cx - 8, cy, cx + 6, cy - 11, cx + 6, cy + 11, icon);
-  else         g.fillTriangle(cx + 8, cy, cx - 6, cy - 11, cx - 6, cy + 11, icon);
+  g.fillRect(cx - 11, cy - 2, 23, 5, icon);                 // Minus-Balken
+  if (dir > 0) g.fillRect(cx - 2, cy - 11, 5, 23, icon);    // senkrechter Balken -> Plus
 }
 
 // Ein/Aus-Taste neben dem Ist-Wert: Rahmen + Füllung je nach Zustand
@@ -795,13 +805,15 @@ void renderMain(Adafruit_GFX& g, int ox, int oy) {
   drawLabelRow(g, ox, oy + LABEL_SOLL_Y, "Soll");
   drawArrowButton(g, ox, oy, btnDown, -1, s.arrow == -1);
   drawArrowButton(g, ox, oy, btnUp,   +1, s.arrow == +1);
-  printCentered(g, s.setp, ox + SCREEN_W / 2, oy + VALUE_SOLL_Y, 4, t.fg);
+  uint16_t setCol = s.setKind == 2 ? C_RED : (s.setKind == 1 ? C_ORANGE : t.fg);
+  printCentered(g, s.setp, ox + SCREEN_W / 2, oy + VALUE_SOLL_Y, 4, setCol);
 
   // Ist-Druck mit Entschärfen (links) und Automatik (rechts)
   drawLabelRow(g, ox, oy + LABEL_IST_Y, "Ist");
   drawVentButton(g, ox, oy, s.ventOn);
   drawAutoButton(g, ox, oy, s.autoOn);
-  printCentered(g, s.value, ox + SCREEN_W / 2, oy + VALUE_IST_Y, 4, s.valueOk ? t.fg : t.dim);
+  uint16_t istCol = s.devKind == 0 ? t.ok : (s.devKind == 1 ? C_ORANGE : (s.devKind == 2 ? C_RED : t.dim));
+  printCentered(g, s.value, ox + SCREEN_W / 2, oy + VALUE_IST_Y, 4, istCol);
 
   // Details (dunkel: gelb, hell: orange)
   // Schriftgröße 2: Zeichen sind 14 px hoch -> (Zeilenhöhe - 14) / 2 für die Mitte
@@ -885,6 +897,16 @@ void updateUI() {
   if (ok) snprintf(s.value, sizeof(s.value), "%.2f", bar.value);
   else    strcpy(s.value, "--.--");
   s.valueOk = ok;
+  s.setKind = setCbar >= SET_MAX_CBAR ? 2 : (setCbar >= SET_WARN_CBAR ? 1 : 0);
+
+  if (!ok) {
+    s.devKind = 3;
+  } else {
+    float soll = setCbar / 100.0f;
+    float base = soll > DEV_MIN_BASE ? soll : DEV_MIN_BASE;
+    float dev  = fabsf(bar.value - soll) / base * 100.0f;
+    s.devKind  = dev <= DEV_OK_PCT ? 0 : (dev <= DEV_WARN_PCT ? 1 : 2);
+  }
   s.autoOn  = autoEnabled;
   s.ventOn  = ventActive || ventRequested;
 
@@ -916,10 +938,12 @@ void updateUI() {
   if (!uiValid || strcmp(s.status, uiCur.status) != 0 || s.statusKind != uiCur.statusKind) {
     y0 = TITLE_Y + TITLE_H; y1 = SCREEN_H;                         // alles unter der Überschrift
   }
-  if (!uiValid || strcmp(s.setp, uiCur.setp) != 0 || s.arrow != uiCur.arrow) {
+  if (!uiValid || strcmp(s.setp, uiCur.setp) != 0 || s.arrow != uiCur.arrow ||
+      s.setKind != uiCur.setKind) {
     y0 = min(y0, LABEL_SOLL_Y); y1 = max(y1, btnDown.y + btnDown.h);   // Soll-Zeile
   }
   if (!uiValid || strcmp(s.value, uiCur.value) != 0 || s.valueOk != uiCur.valueOk ||
+      s.devKind != uiCur.devKind ||
       s.autoOn != uiCur.autoOn || s.ventOn != uiCur.ventOn) {
     y0 = min(y0, (int)btnVent.y); y1 = max(y1, btnVent.y + btnVent.h);   // nur Ist-Zeile
   }
