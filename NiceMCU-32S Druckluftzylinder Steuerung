@@ -1,0 +1,1198 @@
+// created by Sergej Kolmogorov, Instagram: https://www.instagram.com/sergej.kolmogorov/
+// YouTube: https://www.youtube.com/@SergejKolmogorov
+// Code is free to use after subscribing my channel =)
+
+/*
+  Druckanzeige_CYD.ino  –  Druck messen und anzeigen
+  ------------------------------------------------------------------
+  Board : NiceMCU-32S-DEV_2.8IPS (ESP32, ST7789 240x320 SPI, CST816D Touch)
+  Sensor: Drucktransmitter 0,5–4,5 V -> 0–200 PSI an AIN0 eines ADS1115
+          (ADS1115 an 5 V, I2C über Pegelwandler auf 3,3 V, Stecker "I2C": IO21/IO22)
+
+  Architektur
+   - DataStore : zentrale Datensammlung (thread-sicher). Sensoren SCHREIBEN,
+                 Anzeige/Steuerung LESEN. Lesen entnimmt nichts -> beliebig viele Leser.
+   - taskSensor: Core 0, liest ADS1115 (Wire, IO21/22), glättet (EMA), schreibt in den DataStore
+   - taskControl: Core 0, einzige Stelle, die die Ventile schaltet (IO18 = Füllen, IO27 = Ablassen),
+                 Verriegelung: nie beide offen. Handbetrieb hat Vorrang vor der Auto-Regelung.
+   - loop()    : Core 1, Touch (Wire1, IO33/32) + Oberfläche, liest DataStore
+
+  Oberfläche
+   - Tastenleiste: Ventil 1, Ventil 2 (gedrückt halten = offen), Glühbirne = Theme, QR = YouTube-Seite
+   - QR-Seite gleitet seitlich herein, zurück per Taste "< Zurück" oder Wischen
+
+  Arduino IDE
+   - Board "ESP32 Dev Module"
+   - Bibliotheken: "Adafruit ST7735 and ST7789 Library", "Adafruit GFX Library"
+*/
+
+#include <Arduino.h>
+#include <SPI.h>
+#include <Wire.h>
+#include <math.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7789.h>
+#include "qrcode.h"     // QR-Generator aus dem ESP32-SDK (keine Zusatzbibliothek)
+
+// ============================ Pins Display / Touch ============================
+#define PIN_MOSI   13
+#define PIN_SCLK   14
+#define PIN_CS     15
+#define PIN_DC     12
+#define PIN_RST     2   // gemeinsamer Reset für Display + Touch
+#define PIN_BL     25   // Backlight (active-low MOSFET)
+#define BL_ON      LOW  // bleibt der Bildschirm dunkel -> HIGH
+#define PIN_TSDA   33   // Touch I2C (Wire1)
+#define PIN_TSCL   32
+#define TOUCH_ADDR 0x15
+
+#define DISPLAY_ROTATION 2   // 0 = Hochformat, 2 = Hochformat 180° gedreht
+#define TOUCH_FLIP_180   0   // 1 = Touch-Koordinaten um 180° drehen
+#define SCREEN_W   240
+#define SCREEN_H   320
+#define BAND_H      40       // Render-Streifen: 240 x 40 x 2 Byte = 19,2 KB
+
+// ============================ Gesten ============================
+#define SWIPE_START    12   // ab so vielen Pixeln seitlicher Bewegung gilt es als Wischen
+#define RELEASE_COUNT   3   // so viele Leer-Lesungen hintereinander = Finger losgelassen
+
+// ============================ I2C Sensor ============================
+#define I2C_SDA    21   // Stecker "I2C"
+#define I2C_SCL    22
+#define I2C_FREQ   100000   // 100 kHz, unkritisch mit Pegelwandler
+
+#define ADS_ADDR   0x48
+
+// PGA (Messbereich ADS1115): 0 = ±6,144 V | 1 = ±4,096 V | 2 = ±2,048 V
+#define ADS_PGA    0
+const float ADS_FSR[] = {6.144f, 4.096f, 2.048f};
+const float ADS_LSB   = ADS_FSR[ADS_PGA] / 32768.0f;
+// Differenzmessung: AIN0 gegen AIN1 statt gegen GND des ADS1115.
+// Dafür eine eigene Leitung von GND direkt AM SENSOR zu AIN1 legen (führt keinen Strom).
+// Dann stört der Ventilstrom auf der Masseleitung die Messung nicht mehr.
+// 0 = AIN0 gegen GND (bisherige Verdrahtung), 1 = AIN0 gegen AIN1
+#define ADS_DIFFERENTIAL 0
+#if ADS_DIFFERENTIAL
+  #define ADS_MUX 0x0000            // MUX=000: AIN0 - AIN1
+#else
+  #define ADS_MUX 0x4000            // MUX=100: AIN0 - GND
+#endif
+// OS=1 | MUX | PGA | MODE=1 (Single-Shot) | DR=100 (128 SPS) | Komparator aus
+const uint16_t ADS_CONFIG = 0x8000 | ADS_MUX | (ADS_PGA << 9) | 0x0100 | 0x0080 | 0x0003;
+
+const float DIVIDER_FACTOR = 1.0f;    // kein Spannungsteiler (ADS1115 läuft an 5 V)
+
+// Nullpunkt: Sensorspannung bei 0 bar Überdruck (Datenblatt 0,5 V).
+// Abgleich: Sensor drucklos, im seriellen Monitor die Spannung ablesen und hier eintragen.
+const float SENSOR_V_MIN   = 0.5f;
+const float SENSOR_V_MAX   = 4.5f;
+const float SENSOR_PSI_MAX = 200.0f;
+const float V_BROKEN_LOW   = 0.30f;   // darunter: Kabelbruch / Sensor fehlt
+const float V_BROKEN_HIGH  = 4.80f;   // darüber: Kurzschluss gegen Versorgung
+const float PSI_TO_BAR     = 0.0689476f;
+const float EMA_ALPHA      = 0.2f;
+
+// ============================ Ventile ============================
+#define PIN_VALVE_IN   18   // Ventil 1: Druckluft in den Zylinder
+#define PIN_VALVE_OUT  27   // Ventil 2: Druck aus dem Zylinder ablassen
+#define VALVE_ON       HIGH // Pegel "Ventil offen" (MOSFET-Treiber)
+const uint32_t VALVE_DEADTIME_MS = 5;   // Pause beim direkten Wechsel Füllen <-> Ablassen
+
+// Automatische Regelung (Zweipunkt mit Pulsen), per Taste ein/aus
+#define AUTO_START     false      // Zustand nach dem Einschalten
+const float    AUTO_HYST_BAR   = 0.10f;   // Ablassen erst ab Sollwert + Hysterese
+const uint32_t AUTO_PULSE_MS   = 20;      // Ventil-Öffnungspuls
+const uint32_t AUTO_PAUSE_MS   = 100;     // Pause zum Nachmessen
+
+// Entschärfen: Auslassventil offen, bis sich der Druck VENT_STABLE_MS lang
+// um nicht mehr als VENT_BAND_BAR ändert
+const float    VENT_BAND_BAR   = 0.30f;
+const uint32_t VENT_STABLE_MS  = 3000;
+const uint32_t VENT_MAX_MS     = 60000;   // Sicherheitsgrenze, falls der Sensor ausfällt
+
+// ============================ Sollwert ============================
+// intern in 1/100 bar (ganzzahlig, keine Rundungsfehler)
+const int      SET_START_CBAR  = 150;     // Startwert 1,50 bar
+const int      SET_MIN_CBAR    = 0;       // 0,00 bar
+const int      SET_MAX_CBAR    = 1000;    // 10,00 bar
+const uint32_t SET_HOLD_MS     = 1000;    // ab so langem Halten: Schnelllauf
+const uint32_t SET_REPEAT_MS   = 60;      // Schrittabstand im Schnelllauf
+const uint32_t SET_TURBO_MS    = 3000;    // ab so langem Halten: Zehnerschritte
+
+// ============================ Timing ============================
+const uint32_t SENSOR_PERIOD_MS = 20;    // 50 Hz
+const uint32_t UI_PERIOD_MS     = 100;   // max. 10 FPS (gezeichnet wird nur bei Änderung)
+const uint32_t VALVE_SHOW_MS    = 500;   // Ventiltaste bleibt nach einem Automatik-Puls so lange farbig
+const uint32_t DETAIL_PERIOD_MS = 500;   // PSI/V-Zeile nur 2x pro Sekunde aktualisieren
+const uint32_t STALE_MS         = 500;   // älter = "keine aktuellen Daten"
+
+// ============================ QR-Code ============================
+const char* QR_URL = "https://youtube.com/@sergejkolmogorov";
+#define QR_MAX 41                 // max. Modulgröße (Version 6)
+
+// =================================================================
+//   Typen – stehen bewusst ganz oben: Die Arduino IDE erzeugt
+//   Funktionsprototypen vor der ersten Funktion.
+// =================================================================
+struct Theme {
+  uint16_t bg;          // Hintergrund
+  uint16_t fg;          // Haupttext / QR-Code
+  uint16_t dim;         // dezente Elemente, Linien
+  uint16_t bar;         // Tastenleiste oben
+  uint16_t header;      // Überschrift-Balken
+  uint16_t headerText;  // Text der Überschrift
+  uint16_t panel;       // Tastenfläche
+  uint16_t border;      // Tastenrand
+  uint16_t icon;        // Symbole auf den Tasten (Lampe aus, QR)
+  uint16_t info;        // PSI- und Spannungsanzeige
+  uint16_t ok;          // Status OK
+  uint16_t warn;        // Status Warnung
+  uint16_t err;         // Status Fehler
+  uint16_t bulbOn;      // Glühbirne Füllung (an)
+  uint16_t bulbRay;     // Glühbirne Strahlen / Rand (an)
+  uint16_t label;       // Beschriftungen "Soll", "Ist", "bar"
+};
+
+struct Button { int x, y, w, h; };
+
+// Inhalt des Hauptbildschirms (nur neu zeichnen, wenn sich etwas ändert)
+struct UiState {
+  char    setp[12];     // Soll-Druck
+  int8_t  arrow;        // gedrückte Pfeiltaste: -1, 0, +1
+  char    value[12];    // Ist-Druck
+  char    line1[28];    // PSI + Spannung
+  char    status[24];
+  bool    valueOk;
+  bool    autoOn;       // automatische Regelung aktiv
+  bool    ventOn;       // Entschärfen läuft
+  uint8_t statusKind;   // 0 = OK, 1 = Warnung, 2 = Fehler
+};
+
+// Zustand der Tastenleiste (nur neu zeichnen, wenn sich etwas ändert)
+struct BarState {
+  uint8_t valve;        // tatsächlicher Ventilzustand (ValveCmd)
+  uint8_t manual;       // gedrückte Ventiltaste (ValveCmd)
+  bool    vent;         // Entschärfen läuft
+  bool    light;        // helles Theme
+};
+
+enum Screen   { SCREEN_MAIN, SCREEN_QR };
+enum Gesture  { G_NONE, G_PENDING, G_SWIPE, G_VALVE1, G_VALVE2, G_ARROW_DN, G_ARROW_UP, G_IGNORE };
+enum ValveCmd : uint8_t { V_CLOSED = 0, V_FILL = 1, V_VENT = 2 };
+
+// ============================ Themes ============================
+//                          bg      fg      dim     bar     header  hdrTxt  panel   border  icon
+//                          info    ok      warn    err     bulbOn  bulbRay label
+const Theme THEME_DARK  = { 0x0000, 0xFFFF, 0x7BEF, 0x4A69, 0x10A2, 0xFFFF, 0x6B6D, 0xDEFB, 0xEF7D,
+                            0xFFE0, 0x07E0, 0xFD20, 0xF800, 0xFFE0, 0xFFE0, 0xC618 };
+const Theme THEME_LIGHT = { 0xFFFF, 0x0000, 0x8410, 0xE73C, 0xC618, 0x0000, 0xFFFF, 0x8410, 0x0000,
+                            0xFD20, 0x0640, 0xC300, 0xF800, 0xFFE0, 0xFD20, 0x4208 };
+
+// ============================ GUI-Elemente ============================
+#define BAR_H      60     // Tastenleiste
+#define TITLE_Y    60     // Überschrift-Balken direkt darunter
+#define TITLE_H    36
+#define ICON_BTN   52     // Kantenlänge der Tasten in der Tastenleiste
+#define DETAIL_Y   252    // Zeile PSI + Spannung
+#define DETAIL_H   32
+#define STATUS_Y   284    // Statuszeile bis Bildschirmende
+#define STATUS_H   36
+
+#define BTN_GAP    6
+#define BTN_X(i)   (7 + (i) * (ICON_BTN + BTN_GAP))
+
+Button btnV1    = {BTN_X(0), 4, ICON_BTN, ICON_BTN};   // Ventil 1 (Füllen)
+Button btnV2    = {BTN_X(1), 4, ICON_BTN, ICON_BTN};   // Ventil 2 (Ablassen)
+Button btnTheme = {BTN_X(2), 4, ICON_BTN, ICON_BTN};
+Button btnQR    = {BTN_X(3), 4, ICON_BTN, ICON_BTN};
+
+// Arbeitsbereich zwischen Überschrift (96) und Detailzeile (252), gleichmäßig verteilt
+#define LABEL_SOLL_Y  102     // "Soll"
+#define SOLL_BTN_Y    122     // Pfeiltasten (48 px hoch)
+#define VALUE_SOLL_Y  130     // Soll-Zahl (Schriftgröße 4 = 32 px hoch, mittig zu den Tasten)
+#define LABEL_IST_Y   178     // "Ist"
+#define IST_BTN_Y     198     // Entschärfen / Automatik
+#define VALUE_IST_Y   206     // Ist-Zahl
+
+Button btnDown  = {4,   SOLL_BTN_Y, 44, 48};   // Soll-Druck verringern
+Button btnUp    = {192, SOLL_BTN_Y, 44, 48};   // Soll-Druck erhöhen
+Button btnVent  = {4,   IST_BTN_Y,  44, 48};   // Entschärfen (Druck ablassen)
+Button btnAuto  = {192, IST_BTN_Y,  44, 48};   // automatische Regelung ein/aus
+
+#define C_VALVE_IN   0x0560   // Taste Ventil 1 offen (grün)
+#define C_VALVE_OUT  0xC2A0   // Taste Ventil 2 offen (orange)
+Button btnBack  = {40, 268, 160, 42};   // Zurück (QR-Bildschirm)
+
+// =================================================================
+//                       DataStore (Datensammlung)
+// =================================================================
+enum ChannelId : uint8_t {
+  CH_P1_BAR,
+  CH_P1_PSI,
+  CH_P1_VOLT,
+  CH_VALVE_IN,      // 1 = Ventil 1 offen
+  CH_VALVE_OUT,     // 1 = Ventil 2 offen
+  CH_SET_BAR,       // Soll-Druck (von der Oberfläche)
+  CH_AUTO,          // 1 = automatische Regelung aktiv
+  CH_VENT,          // 1 = Entschärfen läuft
+  // weitere Kanäle hier ergänzen, z. B. CH_P2_BAR, CH_RPM3 ...
+  CH_COUNT
+};
+
+const char* CH_NAMES[CH_COUNT] = {
+  "pressure/1.bar",
+  "pressure/1.psi",
+  "pressure/1.volt",
+  "valve/1.in",
+  "valve/2.out",
+  "setpoint/1.bar",
+  "control/auto",
+  "control/vent",
+};
+
+enum Quality : uint8_t { Q_NONE, Q_OK, Q_I2C_ERR, Q_RANGE };
+
+struct Sample {
+  float    value   = NAN;
+  uint32_t tsMs    = 0;
+  Quality  quality = Q_NONE;
+  uint32_t count   = 0;     // Anzahl Updates (zum Erkennen neuer Werte)
+};
+
+class DataStore {
+ public:
+  void publish(ChannelId id, float v, Quality q = Q_OK) {
+    uint32_t now = millis();
+    portENTER_CRITICAL(&mux_);
+    s_[id].value   = v;
+    s_[id].tsMs    = now;
+    s_[id].quality = q;
+    s_[id].count++;
+    portEXIT_CRITICAL(&mux_);
+  }
+  // Fehler melden, Wert und Zeitstempel bleiben (-> wird automatisch "alt")
+  void setQuality(ChannelId id, Quality q) {
+    portENTER_CRITICAL(&mux_);
+    s_[id].quality = q;
+    portEXIT_CRITICAL(&mux_);
+  }
+  Sample get(ChannelId id) {
+    portENTER_CRITICAL(&mux_);
+    Sample c = s_[id];
+    portEXIT_CRITICAL(&mux_);
+    return c;
+  }
+  static bool isFresh(const Sample& s, uint32_t maxAgeMs) {
+    return s.quality == Q_OK && (millis() - s.tsMs) <= maxAgeMs;
+  }
+
+ private:
+  Sample s_[CH_COUNT];
+  portMUX_TYPE mux_ = portMUX_INITIALIZER_UNLOCKED;
+};
+
+DataStore store;
+
+// ============================ Globaler Zustand UI ============================
+SPIClass hspi(HSPI);
+Adafruit_ST7789 tft(&hspi, PIN_CS, PIN_DC, PIN_RST);
+GFXcanvas16* band = nullptr;
+
+uint8_t qrMatrix[QR_MAX * QR_MAX];
+int     qrSize = 0;
+
+bool    lightTheme    = false;
+Screen  currentScreen = SCREEN_MAIN;
+Gesture gesture       = G_NONE;
+
+int viewPos   = 0;      // 0 = Hauptbildschirm, 240 = QR-Bildschirm, dazwischen = Übergang
+int swipeBase = 0;
+int startX = 0, startY = 0;
+int lastX = 0, lastY = 0;
+int releaseCount = 0;
+
+UiState  uiCur;
+bool     uiValid = false;
+BarState barCur;
+bool     barValid = false;
+
+// Ventile: Die UI setzt nur den Wunsch, geschaltet wird ausschließlich in taskControl
+volatile ValveCmd manualCmd  = V_CLOSED;   // gehaltene Ventiltaste
+volatile ValveCmd valveState = V_CLOSED;   // tatsächlicher Zustand der Ausgänge
+volatile uint32_t lastFillMs = 0;          // letzte Bewegung Ventil 1
+volatile uint32_t lastVentMs = 0;          // letzte Bewegung Ventil 2
+volatile bool autoEnabled   = AUTO_START;  // automatische Regelung (UI schaltet, Task liest)
+volatile bool ventRequested = false;       // UI: Entschärfen starten / abbrechen
+volatile bool ventActive    = false;       // Task: Entschärfen läuft
+
+// Soll-Druck (gehört der Oberfläche, wird in den DataStore geschrieben)
+int      setCbar      = SET_START_CBAR;
+int8_t   arrowDir     = 0;                 // gehaltene Pfeiltaste: -1 / +1
+uint32_t arrowStartMs = 0;
+uint32_t arrowLastMs  = 0;
+
+const Theme& theme() { return lightTheme ? THEME_LIGHT : THEME_DARK; }
+
+// =================================================================
+//                           ADS1115
+// =================================================================
+bool adsWriteReg(uint8_t reg, uint16_t val) {
+  Wire.beginTransmission(ADS_ADDR);
+  Wire.write(reg);
+  Wire.write((uint8_t)(val >> 8));
+  Wire.write((uint8_t)(val & 0xFF));
+  return Wire.endTransmission() == 0;
+}
+
+bool adsReadReg(uint8_t reg, uint16_t& val) {
+  Wire.beginTransmission(ADS_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission() != 0) return false;
+  if (Wire.requestFrom((uint8_t)ADS_ADDR, (uint8_t)2) != 2) return false;
+  uint8_t hi = Wire.read();
+  uint8_t lo = Wire.read();
+  val = ((uint16_t)hi << 8) | lo;
+  return true;
+}
+
+// Single-Shot starten, auf Fertig-Bit warten, Spannung an AIN0 zurückgeben
+bool adsReadVoltage(float& volt) {
+  if (!adsWriteReg(0x01, ADS_CONFIG)) return false;
+  uint32_t t0 = millis();
+  uint16_t cfg = 0;
+  do {
+    vTaskDelay(pdMS_TO_TICKS(2));
+    if (!adsReadReg(0x01, cfg)) return false;
+    if (millis() - t0 > 30) return false;      // Timeout
+  } while (!(cfg & 0x8000));                    // OS=1 -> Wandlung fertig
+  uint16_t raw;
+  if (!adsReadReg(0x00, raw)) return false;
+  volt = (int16_t)raw * ADS_LSB;
+  return true;
+}
+
+float psiFromVolt(float v) {
+  if (v <= SENSOR_V_MIN) return 0.0f;
+  if (v >= SENSOR_V_MAX) return SENSOR_PSI_MAX;
+  return (v - SENSOR_V_MIN) * (SENSOR_PSI_MAX / (SENSOR_V_MAX - SENSOR_V_MIN));
+}
+
+// =================================================================
+//                       Task: Sensor (Core 0)
+// =================================================================
+void taskSensor(void*) {
+  float ema  = NAN;
+  float vEma = NAN;                             // geglättete Spannung (für die Anzeige)
+  TickType_t last = xTaskGetTickCount();
+
+  for (;;) {
+    float vAdc;
+    if (adsReadVoltage(vAdc)) {
+      float v = vAdc * DIVIDER_FACTOR;          // Spannung am Sensorausgang
+      vEma = isnan(vEma) ? v : (1.0f - EMA_ALPHA) * vEma + EMA_ALPHA * v;
+      store.publish(CH_P1_VOLT, vEma);
+
+      if (v < V_BROKEN_LOW || v > V_BROKEN_HIGH) {
+        store.setQuality(CH_P1_PSI, Q_RANGE);
+        store.setQuality(CH_P1_BAR, Q_RANGE);
+        ema = NAN;                              // Glättung neu starten
+      } else {
+        float psi = psiFromVolt(v);
+        ema = isnan(ema) ? psi : (1.0f - EMA_ALPHA) * ema + EMA_ALPHA * psi;
+        store.publish(CH_P1_PSI, ema);
+        store.publish(CH_P1_BAR, ema * PSI_TO_BAR);
+      }
+    } else {
+      store.setQuality(CH_P1_VOLT, Q_I2C_ERR);
+      store.setQuality(CH_P1_PSI,  Q_I2C_ERR);
+      store.setQuality(CH_P1_BAR,  Q_I2C_ERR);
+    }
+    vTaskDelayUntil(&last, pdMS_TO_TICKS(SENSOR_PERIOD_MS));
+  }
+}
+
+// =================================================================
+//                    Ventile + Task: Steuerung (Core 0)
+// =================================================================
+// Einzige Stelle, die die Ventil-Ausgänge schaltet.
+// Reihenfolge: erst schließen, dann öffnen -> beide Ventile sind nie gleichzeitig offen.
+void applyValves(ValveCmd c) {
+  if (c == valveState) return;
+
+  // Zeitpunkt jeder Ventilbewegung merken (für die ruhige Tastenanzeige)
+  uint32_t now = millis();
+  if (valveState == V_FILL || c == V_FILL) lastFillMs = now;
+  if (valveState == V_VENT || c == V_VENT) lastVentMs = now;
+
+  // Direkter Wechsel Füllen <-> Ablassen: erst beide zu, kurze Totzeit
+  if (valveState != V_CLOSED && c != V_CLOSED) {
+    digitalWrite(PIN_VALVE_IN,  !VALVE_ON);
+    digitalWrite(PIN_VALVE_OUT, !VALVE_ON);
+    valveState = V_CLOSED;
+    vTaskDelay(pdMS_TO_TICKS(VALVE_DEADTIME_MS));
+  }
+
+  if (c != V_FILL) digitalWrite(PIN_VALVE_IN,  !VALVE_ON);
+  if (c != V_VENT) digitalWrite(PIN_VALVE_OUT, !VALVE_ON);
+  if (c == V_FILL) digitalWrite(PIN_VALVE_IN,  VALVE_ON);
+  if (c == V_VENT) digitalWrite(PIN_VALVE_OUT, VALVE_ON);
+  valveState = c;
+
+  store.publish(CH_VALVE_IN,  c == V_FILL ? 1.0f : 0.0f);
+  store.publish(CH_VALVE_OUT, c == V_VENT ? 1.0f : 0.0f);
+}
+
+// Zweipunktregelung mit kurzen Pulsen (wie im Jetson-Code)
+ValveCmd autoStep() {
+  static ValveCmd pulse = V_CLOSED;
+  static uint32_t t0 = 0;
+  uint32_t now = millis();
+
+  if (pulse != V_CLOSED) {                       // Puls läuft
+    if (now - t0 < AUTO_PULSE_MS) return pulse;
+    pulse = V_CLOSED;
+    t0 = now;
+    return V_CLOSED;
+  }
+  if (now - t0 < AUTO_PAUSE_MS) return V_CLOSED; // Pause zum Nachmessen
+
+  Sample p = store.get(CH_P1_BAR);
+  Sample s = store.get(CH_SET_BAR);
+  if (!DataStore::isFresh(p, STALE_MS) || s.quality != Q_OK) return V_CLOSED;   // keine Daten -> zu
+
+  if (p.value < s.value)                       pulse = V_FILL;
+  else if (p.value >= s.value + AUTO_HYST_BAR) pulse = V_VENT;
+  else return V_CLOSED;
+
+  t0 = now;
+  return pulse;
+}
+
+void stopVent(const char* why) {
+  ventActive    = false;
+  ventRequested = false;
+  Serial.printf("Entschaerfen beendet: %s\n", why);
+}
+
+void taskControl(void*) {
+  float    ventRef     = NAN;   // Bezugsdruck für die Stillstands-Erkennung
+  uint32_t ventRefMs   = 0;
+  uint32_t ventStartMs = 0;
+  int      lastAuto = -1, lastVent = -1;
+
+  for (;;) {
+    uint32_t now = millis();
+
+    // ---- Entschärfen: starten / abbrechen / fertig ----
+    if (ventRequested && !ventActive) {
+      ventActive  = true;
+      autoEnabled = false;                       // Regelung aus, sonst würde sie gegensteuern
+      ventRef     = NAN;
+      ventRefMs   = ventStartMs = now;
+      Serial.println("Entschaerfen gestartet");
+    } else if (!ventRequested && ventActive) {
+      stopVent("abgebrochen");
+    }
+
+    if (ventActive) {
+      Sample p = store.get(CH_P1_BAR);
+      if (DataStore::isFresh(p, STALE_MS)) {
+        if (isnan(ventRef) || fabsf(p.value - ventRef) > VENT_BAND_BAR) {
+          ventRef   = p.value;                   // Druck ändert sich noch -> neu messen
+          ventRefMs = now;
+        } else if (now - ventRefMs >= VENT_STABLE_MS) {
+          stopVent("Druck stabil");
+        }
+      } else {
+        ventRef   = NAN;                         // ohne Messwert kein "stabil"
+        ventRefMs = now;
+      }
+      if (ventActive && now - ventStartMs >= VENT_MAX_MS) stopVent("Zeitlimit");
+    }
+
+    // ---- Ventile: Hand > Entschärfen > Automatik ----
+    ValveCmd m = manualCmd;
+    ValveCmd cmd;
+    if (m == V_VENT || (m == V_FILL && !ventActive)) cmd = m;
+    else if (ventActive)  cmd = V_VENT;
+    else if (autoEnabled) cmd = autoStep();
+    else                  cmd = V_CLOSED;
+    applyValves(cmd);
+
+    // Zustände in die Datensammlung
+    if ((int)autoEnabled != lastAuto) { lastAuto = autoEnabled; store.publish(CH_AUTO, lastAuto); }
+    if ((int)ventActive  != lastVent) { lastVent = ventActive;  store.publish(CH_VENT, lastVent); }
+
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+// =================================================================
+//                           QR-Code
+// =================================================================
+void qrCapture(esp_qrcode_handle_t qr) {
+  int s = esp_qrcode_get_size(qr);
+  if (s > QR_MAX) { qrSize = 0; return; }
+  qrSize = s;
+  for (int y = 0; y < s; y++)
+    for (int x = 0; x < s; x++)
+      qrMatrix[y * s + x] = esp_qrcode_get_module(qr, x, y) ? 1 : 0;
+}
+
+bool generateQR(const char* text) {
+  esp_qrcode_config_t cfg = {};
+  cfg.display_func       = qrCapture;
+  cfg.max_qrcode_version = 6;
+  cfg.qrcode_ecc_level   = ESP_QRCODE_ECC_MED;
+  qrSize = 0;
+  return esp_qrcode_generate(&cfg, text) == ESP_OK && qrSize > 0;
+}
+
+void drawQR(Adafruit_GFX& g, int x0, int y0, int scale, uint16_t fg, uint16_t bg) {
+  if (qrSize == 0) return;
+  g.fillRect(x0, y0, qrSize * scale, qrSize * scale, bg);
+  for (int y = 0; y < qrSize; y++)
+    for (int x = 0; x < qrSize; x++)
+      if (qrMatrix[y * qrSize + x])
+        g.fillRect(x0 + x * scale, y0 + y * scale, scale, scale, fg);
+}
+
+// =================================================================
+//                           Touch
+// =================================================================
+bool readTouch(int& x, int& y) {
+  Wire1.beginTransmission(TOUCH_ADDR);
+  Wire1.write(0x02);                         // ab Register "Anzahl Finger"
+  if (Wire1.endTransmission(false) != 0) return false;
+  if (Wire1.requestFrom((uint8_t)TOUCH_ADDR, (uint8_t)5) != 5) return false;
+
+  uint8_t fingers = Wire1.read();
+  uint8_t xh = Wire1.read(), xl = Wire1.read();
+  uint8_t yh = Wire1.read(), yl = Wire1.read();
+  if ((fingers & 0x0F) == 0) return false;
+
+  x = ((xh & 0x0F) << 8) | xl;
+  y = ((yh & 0x0F) << 8) | yl;
+
+#if TOUCH_FLIP_180
+  x = (SCREEN_W - 1) - x;
+  y = (SCREEN_H - 1) - y;
+#endif
+
+  x = constrain(x, 0, SCREEN_W - 1);
+  y = constrain(y, 0, SCREEN_H - 1);
+  return true;
+}
+
+// Trefferfläche mit etwas Rand, damit die Tasten leichter zu treffen sind
+bool hitButton(const Button& b, int x, int y, int pad) {
+  return x >= b.x - pad && x < b.x + b.w + pad && y >= b.y - pad && y < b.y + b.h + pad;
+}
+
+// Taste am unteren Rand: volle Breite, von knapp über der Taste bis Bildschirmende
+bool inBottomZone(const Button& b, int x, int y) {
+  return y >= b.y - 6 && y < SCREEN_H && x >= 0 && x < SCREEN_W;
+}
+
+// =================================================================
+//                       Zeichenfunktionen
+// =================================================================
+void printCentered(Adafruit_GFX& g, const char* text, int cx, int y, uint8_t size, uint16_t color) {
+  int16_t bx, by;
+  uint16_t bw, bh;
+  g.setTextWrap(false);
+  g.setTextSize(size);
+  g.getTextBounds(text, 0, 0, &bx, &by, &bw, &bh);
+  g.setTextColor(color);
+  g.setCursor(cx - bw / 2, y);
+  g.print(text);
+}
+
+void drawIconButton(Adafruit_GFX& g, int ox, int oy, const Button& b) {
+  const Theme& t = theme();
+  g.fillRoundRect(ox + b.x, oy + b.y, b.w, b.h, 8, t.panel);
+  g.drawRoundRect(ox + b.x, oy + b.y, b.w, b.h, 8, t.border);
+}
+
+// Glühbirne: an = gelb mit Strahlen, aus = nur Umriss
+void drawBulb(Adafruit_GFX& g, int cx, int cy, bool on) {
+  const Theme& t = theme();
+  int gy = cy - 6;                      // Mittelpunkt des Glaskolbens
+  uint16_t base = t.dim;
+
+  if (on) {
+    // Strahlen
+    for (int a = -180; a <= 0; a += 45) {
+      float r = a * DEG_TO_RAD;
+      g.drawLine(cx + cos(r) * 14, gy + sin(r) * 14, cx + cos(r) * 19, gy + sin(r) * 19, t.bulbRay);
+    }
+    g.fillCircle(cx, gy, 10, t.bulbOn);
+    g.fillRect(cx - 5, gy + 6, 11, 6, t.bulbOn);
+    g.drawCircle(cx, gy, 10, t.bulbRay);
+  } else {
+    base = t.icon;
+    g.fillCircle(cx, gy, 10, t.panel);
+    g.drawCircle(cx, gy, 10, t.icon);
+    g.drawCircle(cx, gy, 9, t.icon);
+    g.fillRect(cx - 5, gy + 6, 11, 6, t.panel);
+    g.drawFastVLine(cx - 5, gy + 6, 6, t.icon);
+    g.drawFastVLine(cx + 5, gy + 6, 6, t.icon);
+  }
+  // Sockel
+  g.fillRect(cx - 5, gy + 12, 11, 8, base);
+  g.drawFastHLine(cx - 5, gy + 14, 11, t.panel);
+  g.drawFastHLine(cx - 5, gy + 17, 11, t.panel);
+  g.fillRect(cx - 2, gy + 20, 5, 2, base);
+}
+
+// Schaltzeichen 2/2-Wegeventil (Magnet links, Feder rechts, Ruhestellung gesperrt)
+void drawValveIcon(Adafruit_GFX& g, int cx, int cy, uint16_t col) {
+  const int s  = 14;                 // Kantenlänge eines Schaltfelds
+  int x0 = cx - s;                   // linkes Feld (offen, Pfeil)
+  int x1 = cx;                       // rechtes Feld (gesperrt, Ruhestellung)
+  int y0 = cy - s / 2;
+
+  // Schaltfelder
+  g.drawRect(x0, y0, s + 1, s, col);
+  g.drawRect(x1, y0, s, s, col);
+
+  // Linkes Feld: Durchfluss (Pfeil nach oben)
+  int ax = x0 + s / 2;
+  g.drawFastVLine(ax, y0 + 5, s - 7, col);
+  g.fillTriangle(ax, y0 + 2, ax - 3, y0 + 6, ax + 3, y0 + 6, col);
+
+  // Rechtes Feld: beide Anschlüsse gesperrt (T-Symbole)
+  int bx = x1 + s / 2;
+  g.drawFastVLine(bx, y0, 4, col);
+  g.drawFastHLine(bx - 3, y0 + 4, 7, col);
+  g.drawFastVLine(bx, y0 + s - 4, 4, col);
+  g.drawFastHLine(bx - 3, y0 + s - 5, 7, col);
+
+  // Anschlüsse (an der Ruhestellung)
+  g.drawFastVLine(bx, y0 - 4, 4, col);
+  g.drawFastVLine(bx, y0 + s, 4, col);
+
+  // Magnetbetätigung links
+  g.drawRect(x0 - 7, y0 + 3, 7, s - 6, col);
+  g.drawLine(x0 - 7, y0 + s - 4, x0 - 1, y0 + 3, col);
+
+  // Feder rechts (Zickzack)
+  int fx = x1 + s, fy = y0 + s / 2;
+  g.drawLine(fx,     fy,     fx + 2, fy - 3, col);
+  g.drawLine(fx + 2, fy - 3, fx + 4, fy + 3, col);
+  g.drawLine(fx + 4, fy + 3, fx + 6, fy - 3, col);
+  g.drawLine(fx + 6, fy - 3, fx + 7, fy,     col);
+}
+
+// Ventiltaste: open = Ventil offen, disabled = andere Taste wird gehalten
+void drawValveButton(Adafruit_GFX& g, int ox, int oy, const Button& b, const char* num,
+                     bool open, bool disabled, uint16_t activeCol) {
+  const Theme& t = theme();
+  uint16_t fill   = open ? activeCol : (disabled ? t.bar : t.panel);
+  uint16_t border = open ? activeCol : (disabled ? t.dim : t.border);
+  uint16_t icon   = open ? 0xFFFF    : (disabled ? t.dim : t.icon);
+
+  g.fillRoundRect(ox + b.x, oy + b.y, b.w, b.h, 8, fill);
+  g.drawRoundRect(ox + b.x, oy + b.y, b.w, b.h, 8, border);
+
+  g.setTextSize(1);
+  g.setTextColor(icon);
+  g.setCursor(ox + b.x + 5, oy + b.y + 4);
+  g.print(num);
+
+  drawValveIcon(g, ox + b.x + b.w / 2, oy + b.y + b.h / 2 + 3, icon);
+}
+
+// Kleine Beschriftung links über der Zahl, Einheit rechts
+void drawLabelRow(Adafruit_GFX& g, int ox, int y, const char* label) {
+  const Theme& t = theme();
+  g.setTextSize(2);
+  g.setTextColor(t.label);
+  g.setCursor(ox + btnDown.x + btnDown.w + 8, y);
+  g.print(label);
+  g.setCursor(ox + btnUp.x - 8 - 36, y);          // "bar" = 3 Zeichen x 12 px
+  g.print("bar");
+}
+
+// Pfeiltaste: dir = -1 (links) / +1 (rechts)
+void drawArrowButton(Adafruit_GFX& g, int ox, int oy, const Button& b, int dir, bool pressed) {
+  const Theme& t = theme();
+  uint16_t fill = pressed ? t.border : t.panel;
+  uint16_t icon = pressed ? t.panel  : t.icon;
+  g.fillRoundRect(ox + b.x, oy + b.y, b.w, b.h, 8, fill);
+  g.drawRoundRect(ox + b.x, oy + b.y, b.w, b.h, 8, t.border);
+
+  int cx = ox + b.x + b.w / 2, cy = oy + b.y + b.h / 2;
+  if (dir < 0) g.fillTriangle(cx - 8, cy, cx + 6, cy - 11, cx + 6, cy + 11, icon);
+  else         g.fillTriangle(cx + 8, cy, cx - 6, cy - 11, cx - 6, cy + 11, icon);
+}
+
+// Ein/Aus-Taste neben dem Ist-Wert: Rahmen + Füllung je nach Zustand
+void drawToggleFrame(Adafruit_GFX& g, int ox, int oy, const Button& b, bool on, uint16_t onCol,
+                     uint16_t& iconCol) {
+  const Theme& t = theme();
+  g.fillRoundRect(ox + b.x, oy + b.y, b.w, b.h, 8, on ? onCol : t.panel);
+  g.drawRoundRect(ox + b.x, oy + b.y, b.w, b.h, 8, on ? onCol : t.border);
+  iconCol = on ? 0xFFFF : t.icon;
+}
+
+// Automatik: Zielscheibe (Zieldruck verfolgen)
+void drawAutoButton(Adafruit_GFX& g, int ox, int oy, bool on) {
+  uint16_t c;
+  drawToggleFrame(g, ox, oy, btnAuto, on, C_VALVE_IN, c);
+  int cx = ox + btnAuto.x + btnAuto.w / 2, cy = oy + btnAuto.y + btnAuto.h / 2;
+  g.drawCircle(cx, cy, 13, c);
+  g.drawCircle(cx, cy, 12, c);
+  g.drawCircle(cx, cy, 7, c);
+  g.fillCircle(cx, cy, 3, c);
+  g.drawFastHLine(cx - 18, cy, 6, c);
+  g.drawFastHLine(cx + 13, cy, 6, c);
+  g.drawFastVLine(cx, cy - 18, 6, c);
+  g.drawFastVLine(cx, cy + 13, 6, c);
+}
+
+// Entschärfen: Pfeil nach unten auf eine Nulllinie (Druck ablassen)
+void drawVentButton(Adafruit_GFX& g, int ox, int oy, bool on) {
+  uint16_t c;
+  drawToggleFrame(g, ox, oy, btnVent, on, C_VALVE_OUT, c);
+  int cx = ox + btnVent.x + btnVent.w / 2, cy = oy + btnVent.y + btnVent.h / 2;
+  g.fillRect(cx - 2, cy - 15, 5, 14, c);                       // Schaft
+  g.fillTriangle(cx - 9, cy - 2, cx + 9, cy - 2, cx, cy + 8, c); // Spitze
+  g.fillRect(cx - 13, cy + 12, 27, 3, c);                      // Nulllinie
+}
+
+uint16_t statusColor(uint8_t kind) {
+  const Theme& t = theme();
+  return kind == 0 ? t.ok : (kind == 1 ? t.warn : t.err);
+}
+
+// ---------- Hauptbildschirm (ox/oy = Verschiebung) ----------
+void renderMain(Adafruit_GFX& g, int ox, int oy) {
+  const Theme& t = theme();
+  const UiState& s = uiCur;
+  g.setTextWrap(false);
+  g.fillRect(ox, oy, SCREEN_W, SCREEN_H, t.bg);
+
+  // Tastenleiste: Ventil 1, Ventil 2, Theme, QR
+  g.fillRect(ox, oy, SCREEN_W, BAR_H, t.bar);
+
+  drawValveButton(g, ox, oy, btnV1, "1", barCur.valve == V_FILL,
+                  barCur.manual == V_VENT || barCur.vent, C_VALVE_IN);
+  drawValveButton(g, ox, oy, btnV2, "2", barCur.valve == V_VENT, barCur.manual == V_FILL, C_VALVE_OUT);
+
+  drawIconButton(g, ox, oy, btnTheme);
+  drawBulb(g, ox + btnTheme.x + btnTheme.w / 2, oy + btnTheme.y + btnTheme.h / 2, lightTheme);
+
+  drawIconButton(g, ox, oy, btnQR);
+  drawQR(g, ox + btnQR.x + (btnQR.w - qrSize) / 2, oy + btnQR.y + (btnQR.h - qrSize) / 2,
+         1, t.icon, t.panel);
+
+  // Überschrift über die volle Breite
+  g.fillRect(ox, oy + TITLE_Y, SCREEN_W, TITLE_H, t.header);
+  printCentered(g, "Luftdruck", ox + SCREEN_W / 2, oy + TITLE_Y + 6, 3, t.headerText);
+
+  // Soll-Druck mit Pfeiltasten
+  drawLabelRow(g, ox, oy + LABEL_SOLL_Y, "Soll");
+  drawArrowButton(g, ox, oy, btnDown, -1, s.arrow == -1);
+  drawArrowButton(g, ox, oy, btnUp,   +1, s.arrow == +1);
+  printCentered(g, s.setp, ox + SCREEN_W / 2, oy + VALUE_SOLL_Y, 4, t.fg);
+
+  // Ist-Druck mit Entschärfen (links) und Automatik (rechts)
+  drawLabelRow(g, ox, oy + LABEL_IST_Y, "Ist");
+  drawVentButton(g, ox, oy, s.ventOn);
+  drawAutoButton(g, ox, oy, s.autoOn);
+  printCentered(g, s.value, ox + SCREEN_W / 2, oy + VALUE_IST_Y, 4, s.valueOk ? t.fg : t.dim);
+
+  // Details (dunkel: gelb, hell: orange)
+  // Schriftgröße 2: Zeichen sind 14 px hoch -> (Zeilenhöhe - 14) / 2 für die Mitte
+  g.drawFastHLine(ox + 20, oy + DETAIL_Y, SCREEN_W - 40, t.dim);
+  printCentered(g, s.line1, ox + SCREEN_W / 2, oy + DETAIL_Y + (DETAIL_H - 14) / 2 + 1, 2, t.info);
+
+  // Status
+  uint16_t sc = statusColor(s.statusKind);
+  g.drawFastHLine(ox + 20, oy + STATUS_Y, SCREEN_W - 40, t.dim);
+  g.fillCircle(ox + 18, oy + STATUS_Y + STATUS_H / 2, 7, sc);
+  printCentered(g, s.status, ox + SCREEN_W / 2, oy + STATUS_Y + (STATUS_H - 14) / 2 + 1, 2, sc);
+}
+
+// ---------- QR-Bildschirm ----------
+void renderQR(Adafruit_GFX& g, int ox, int oy) {
+  const Theme& t = theme();
+  g.setTextWrap(false);
+  g.fillRect(ox, oy, SCREEN_W, SCREEN_H, t.bg);
+
+  if (qrSize == 0) {
+    printCentered(g, "QR-Fehler", ox + SCREEN_W / 2, oy + 120, 2, t.err);
+  } else {
+    int scale = (SCREEN_W - 2 * 16) / qrSize;     // Ruhezone links/rechts
+    int qrPx  = qrSize * scale;
+    drawQR(g, ox + (SCREEN_W - qrPx) / 2, oy + 24, scale, t.fg, t.bg);
+  }
+
+  // Zurück-Taste
+  g.fillRoundRect(ox + btnBack.x, oy + btnBack.y, btnBack.w, btnBack.h, 8, t.panel);
+  g.drawRoundRect(ox + btnBack.x, oy + btnBack.y, btnBack.w, btnBack.h, 8, t.border);
+  g.cp437(true);
+  printCentered(g, "< Zur\x81" "ck", ox + btnBack.x + btnBack.w / 2, oy + btnBack.y + 14, 2, t.fg);
+  g.cp437(false);
+}
+
+// Bild in Streifen aufbauen: pos = 0 (Haupt) ... 240 (QR); y0..y1 = zu zeichnender Bereich
+void renderRows(int pos, int y0, int y1) {
+  int start = (y0 / BAND_H) * BAND_H;
+  for (int by = start; by < y1 && by < SCREEN_H; by += BAND_H) {
+    if (pos < SCREEN_W) renderMain(*band, -pos, -by);
+    if (pos > 0)        renderQR(*band, SCREEN_W - pos, -by);
+    tft.drawRGBBitmap(0, by, band->getBuffer(), SCREEN_W, BAND_H);
+  }
+  viewPos = pos;
+}
+
+void renderFrame(int pos) {
+  renderRows(pos, 0, SCREEN_H);
+}
+
+// Animiert zum Ziel gleiten (0 = Haupt, 240 = QR)
+void animateTo(int target) {
+  int pos = viewPos;
+  while (pos != target) {
+    int d = target - pos;
+    int step = max(12, abs(d) / 3);
+    if (abs(d) <= step) pos = target;
+    else                pos += (d > 0 ? step : -step);
+    renderFrame(pos);
+  }
+  currentScreen = (target == 0) ? SCREEN_MAIN : SCREEN_QR;
+}
+
+// =================================================================
+//                    Anzeige aus dem DataStore
+// =================================================================
+void updateUI() {
+  Sample bar  = store.get(CH_P1_BAR);
+  Sample psi  = store.get(CH_P1_PSI);
+  Sample volt = store.get(CH_P1_VOLT);
+
+  bool ok    = DataStore::isFresh(bar, STALE_MS);
+  bool stale = (bar.quality == Q_OK) && !ok;
+
+  UiState s;
+  memset(&s, 0, sizeof(s));
+
+  snprintf(s.setp, sizeof(s.setp), "%d.%02d", setCbar / 100, setCbar % 100);
+  s.arrow = arrowDir;
+
+  if (ok) snprintf(s.value, sizeof(s.value), "%.2f", bar.value);
+  else    strcpy(s.value, "--.--");
+  s.valueOk = ok;
+  s.autoOn  = autoEnabled;
+  s.ventOn  = ventActive || ventRequested;
+
+  // PSI/V-Zeile: 1 Nachkommastelle und nur alle DETAIL_PERIOD_MS neu -> kein Flimmern
+  static uint32_t lastDetailMs = 0;
+  uint32_t now = millis();
+  if (!uiValid || now - lastDetailMs >= DETAIL_PERIOD_MS) {
+    lastDetailMs = now;
+    bool vOk = !isnan(volt.value) && volt.quality == Q_OK;
+    char vbuf[10];
+    if (vOk) snprintf(vbuf, sizeof(vbuf), "%.1f V", volt.value);
+    else     strcpy(vbuf, "--- V");
+    if (ok) snprintf(s.line1, sizeof(s.line1), "%.1f PSI  U = %s", psi.value, vbuf);
+    else    snprintf(s.line1, sizeof(s.line1), "--- PSI  U = %s", vbuf);
+  } else {
+    strcpy(s.line1, uiCur.line1);
+  }
+
+  if (ok)                            { strcpy(s.status, "Sensor OK");        s.statusKind = 0; }
+  else if (bar.quality == Q_I2C_ERR) { strcpy(s.status, "I2C Fehler (ADS)"); s.statusKind = 2; }
+  else if (bar.quality == Q_RANGE)   { strcpy(s.status, "Signal ungueltig"); s.statusKind = 2; }
+  else if (stale)                    { strcpy(s.status, "Keine Daten");      s.statusKind = 1; }
+  else                               { strcpy(s.status, "Warte ...");        s.statusKind = 1; }
+
+  if (uiValid && memcmp(&s, &uiCur, sizeof(s)) == 0) return;
+
+  // Welche Bereiche haben sich geändert?
+  int y0 = SCREEN_H, y1 = 0;
+  if (!uiValid || strcmp(s.status, uiCur.status) != 0 || s.statusKind != uiCur.statusKind) {
+    y0 = TITLE_Y + TITLE_H; y1 = SCREEN_H;                         // alles unter der Überschrift
+  }
+  if (!uiValid || strcmp(s.setp, uiCur.setp) != 0 || s.arrow != uiCur.arrow) {
+    y0 = min(y0, LABEL_SOLL_Y); y1 = max(y1, btnDown.y + btnDown.h);   // Soll-Zeile
+  }
+  if (!uiValid || strcmp(s.value, uiCur.value) != 0 || s.valueOk != uiCur.valueOk ||
+      s.autoOn != uiCur.autoOn || s.ventOn != uiCur.ventOn) {
+    y0 = min(y0, (int)btnVent.y); y1 = max(y1, btnVent.y + btnVent.h);   // nur Ist-Zeile
+  }
+  if (!uiValid || strcmp(s.line1, uiCur.line1) != 0) {
+    y0 = min(y0, DETAIL_Y + 1); y1 = max(y1, DETAIL_Y + DETAIL_H);       // nur Detailzeile
+  }
+  uiCur   = s;
+  uiValid = true;
+
+  // Nur zeichnen, wenn der Hauptbildschirm ruhig sichtbar ist
+  if (currentScreen == SCREEN_MAIN && viewPos == 0 && gesture != G_SWIPE && y0 < y1)
+    renderRows(0, y0, y1);
+}
+
+// Soll-Druck ändern und sofort anzeigen
+void changeSetpoint(int deltaCbar) {
+  int n = constrain(setCbar + deltaCbar, SET_MIN_CBAR, SET_MAX_CBAR);
+  if (n != setCbar) {
+    setCbar = n;
+    store.publish(CH_SET_BAR, setCbar / 100.0f);
+  }
+  updateUI();
+}
+
+// Tastenleiste neu zeichnen, wenn sich Ventilzustand oder gehaltene Taste ändern
+void updateBar() {
+  BarState s;
+  memset(&s, 0, sizeof(s));
+  // Im Automatikbetrieb pulsen die Ventile mehrmals pro Sekunde. Damit die Taste
+  // nicht blinkt, bleibt sie nach jedem Puls noch VALVE_SHOW_MS lang farbig.
+  ValveCmd v = valveState;
+  if (v == V_CLOSED && autoEnabled) {
+    uint32_t now = millis();
+    uint32_t f = lastFillMs, o = lastVentMs;
+    bool fillRecent = now - f < VALVE_SHOW_MS;
+    bool ventRecent = now - o < VALVE_SHOW_MS;
+    if (fillRecent && (!ventRecent || f >= o)) v = V_FILL;
+    else if (ventRecent)                       v = V_VENT;
+  }
+  s.valve  = v;
+  s.manual = manualCmd;
+  s.vent   = ventActive || ventRequested;
+  s.light  = lightTheme;
+
+  if (barValid && memcmp(&s, &barCur, sizeof(s)) == 0) return;
+  barCur   = s;
+  barValid = true;
+
+  if (currentScreen == SCREEN_MAIN && viewPos == 0 && gesture != G_SWIPE)
+    renderRows(0, 0, BAR_H);
+}
+
+// =================================================================
+//                       Touch auswerten
+// =================================================================
+void releaseValve() {
+  if (manualCmd != V_CLOSED) {
+    manualCmd = V_CLOSED;
+    Serial.println("Ventil manuell: zu");
+  }
+}
+
+void releaseArrow() {
+  if (arrowDir != 0) {
+    arrowDir = 0;
+    updateUI();                       // Taste wieder normal zeichnen
+    Serial.printf("Soll-Druck: %d.%02d bar\n", setCbar / 100, setCbar % 100);
+  }
+}
+
+void onRelease() {
+  if (gesture == G_VALVE1 || gesture == G_VALVE2 || gesture == G_IGNORE) {
+    releaseValve();
+    releaseArrow();
+  }
+  else if (gesture == G_ARROW_DN || gesture == G_ARROW_UP) {
+    releaseArrow();
+  }
+  else if (gesture == G_SWIPE) {
+    animateTo(viewPos > SCREEN_W / 2 ? SCREEN_W : 0);
+  }
+  else if (gesture == G_PENDING) {   // Tippen
+    if (currentScreen == SCREEN_MAIN) {
+      if (hitButton(btnTheme, lastX, lastY, 4)) {
+        lightTheme = !lightTheme;
+        renderFrame(0);
+        Serial.printf("Theme: %s\n", lightTheme ? "hell" : "dunkel");
+      }
+      else if (hitButton(btnQR, lastX, lastY, 4)) {
+        animateTo(SCREEN_W);
+      }
+    } else {
+      if (inBottomZone(btnBack, lastX, lastY)) animateTo(0);
+    }
+  }
+}
+
+void handleTouch() {
+  int x, y;
+  bool touched = readTouch(x, y);
+
+  if (touched) {
+    releaseCount = 0;
+    lastX = x; lastY = y;
+
+    if (gesture == G_NONE) {
+      startX = x; startY = y;
+      gesture = G_PENDING;
+
+      // Ventiltasten: Drücken und Halten öffnet das Ventil (nur auf dem Hauptbildschirm)
+      if (currentScreen == SCREEN_MAIN && viewPos == 0) {
+        if (hitButton(btnV1, x, y, 3) && manualCmd != V_VENT && !ventActive && !ventRequested) {
+          gesture = G_VALVE1;
+          manualCmd = V_FILL;
+          Serial.println("Ventil 1 manuell: auf");
+        } else if (hitButton(btnV2, x, y, 3) && manualCmd != V_FILL) {
+          gesture = G_VALVE2;
+          manualCmd = V_VENT;
+          Serial.println("Ventil 2 manuell: auf");
+        }
+        // Automatik ein/aus
+        else if (hitButton(btnAuto, x, y, 3)) {
+          gesture = G_IGNORE;
+          if (ventActive || ventRequested) ventRequested = false;   // Entschärfen abbrechen
+          autoEnabled = !autoEnabled;
+          Serial.printf("Automatik: %s\n", autoEnabled ? "AN" : "AUS");
+          updateUI();
+        }
+        // Entschärfen starten / abbrechen
+        else if (hitButton(btnVent, x, y, 3)) {
+          gesture = G_IGNORE;
+          ventRequested = !(ventActive || ventRequested);
+          if (ventRequested) autoEnabled = false;
+          Serial.printf("Entschaerfen: %s\n", ventRequested ? "Start" : "Abbruch");
+          updateUI();
+        }
+        // Pfeiltasten: Klick = 0,01 bar, Halten > 1 s = Schnelllauf
+        else if (hitButton(btnDown, x, y, 3) || hitButton(btnUp, x, y, 3)) {
+          bool up  = hitButton(btnUp, x, y, 3);
+          gesture  = up ? G_ARROW_UP : G_ARROW_DN;
+          arrowDir = up ? +1 : -1;
+          arrowStartMs = arrowLastMs = millis();
+          changeSetpoint(arrowDir);
+        }
+      }
+    }
+
+    // Finger von der Taste gerutscht -> sofort beenden (bis zum Loslassen)
+    if ((gesture == G_VALVE1   && !hitButton(btnV1,   x, y, 12)) ||
+        (gesture == G_VALVE2   && !hitButton(btnV2,   x, y, 12)) ||
+        (gesture == G_ARROW_DN && !hitButton(btnDown, x, y, 12)) ||
+        (gesture == G_ARROW_UP && !hitButton(btnUp,   x, y, 12))) {
+      releaseValve();
+      releaseArrow();
+      gesture = G_IGNORE;
+    }
+
+    if (gesture == G_PENDING && abs(x - startX) > SWIPE_START) {
+      gesture = G_SWIPE;
+      swipeBase = viewPos;
+    }
+
+    // Bildschirm folgt dem Finger
+    if (gesture == G_SWIPE) {
+      int pos = constrain(swipeBase - (x - startX), 0, SCREEN_W);
+      if (abs(pos - viewPos) >= 3) renderFrame(pos);
+    }
+  }
+  else if (gesture != G_NONE) {
+    if (++releaseCount >= RELEASE_COUNT) {
+      onRelease();
+      gesture = G_NONE;
+      releaseCount = 0;
+    }
+  }
+
+  // Schnelllauf, solange eine Pfeiltaste gehalten wird
+  if ((gesture == G_ARROW_DN || gesture == G_ARROW_UP) && arrowDir != 0 && releaseCount == 0) {
+    uint32_t now  = millis();
+    uint32_t held = now - arrowStartMs;
+    if (held >= SET_HOLD_MS && now - arrowLastMs >= SET_REPEAT_MS) {
+      arrowLastMs = now;
+      changeSetpoint(arrowDir * (held >= SET_TURBO_MS ? 10 : 1));
+    }
+  }
+}
+
+// =================================================================
+//                           Setup / Loop
+// =================================================================
+void i2cScan() {
+  Serial.print("I2C-Scan (SDA 21 / SCL 22):");
+  bool any = false;
+  for (uint8_t a = 1; a < 127; a++) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) { Serial.printf(" 0x%02X", a); any = true; }
+  }
+  Serial.println(any ? "" : " nichts gefunden!");
+}
+
+void setup() {
+  // Ventile als Allererstes sicher schließen
+  digitalWrite(PIN_VALVE_IN,  !VALVE_ON);
+  digitalWrite(PIN_VALVE_OUT, !VALVE_ON);
+  pinMode(PIN_VALVE_IN,  OUTPUT);
+  pinMode(PIN_VALVE_OUT, OUTPUT);
+  store.publish(CH_VALVE_IN,  0.0f);
+  store.publish(CH_VALVE_OUT, 0.0f);
+  store.publish(CH_SET_BAR, setCbar / 100.0f);
+
+  Serial.begin(115200);
+  delay(300);
+  Serial.println("\nDruckanzeige NiceMCU startet ...");
+
+  // Display
+  pinMode(PIN_BL, OUTPUT);
+  digitalWrite(PIN_BL, !BL_ON);                  // erst aus, bis Bild steht
+  hspi.begin(PIN_SCLK, -1, PIN_MOSI, PIN_CS);
+  tft.init(SCREEN_W, SCREEN_H);                  // Reset an GPIO2 setzt auch den Touch zurück
+  tft.setSPISpeed(40000000);
+  tft.setRotation(DISPLAY_ROTATION);
+  tft.setTextWrap(false);
+  tft.fillScreen(0x0000);
+
+  band = new GFXcanvas16(SCREEN_W, BAND_H);
+  if (!band || !band->getBuffer()) {
+    Serial.println("Zu wenig RAM fuer Render-Streifen!");
+    while (true) delay(1000);
+  }
+  band->setTextWrap(false);
+
+  // Touch (eigener Bus)
+  delay(50);                                     // Touch nach Reset hochfahren lassen
+  Wire1.begin(PIN_TSDA, PIN_TSCL, 400000);
+
+  // Sensor-Bus
+  Wire.begin(I2C_SDA, I2C_SCL, I2C_FREQ);
+  i2cScan();
+
+  if (generateQR(QR_URL)) Serial.printf("QR-Code erzeugt: %dx%d Module\n", qrSize, qrSize);
+  else                    Serial.println("QR-Code konnte nicht erzeugt werden");
+
+  updateUI();
+  updateBar();
+  renderFrame(0);
+  digitalWrite(PIN_BL, BL_ON);
+
+  xTaskCreatePinnedToCore(taskSensor,  "sensor",  4096, nullptr, 2, nullptr, 0);
+  xTaskCreatePinnedToCore(taskControl, "control", 4096, nullptr, 3, nullptr, 0);
+  Serial.printf("Automatische Regelung: %s\n", AUTO_START ? "AN" : "AUS");
+}
+
+void loop() {
+  static uint32_t lastUi = 0, lastLog = 0;
+  uint32_t now = millis();
+
+  handleTouch();
+  updateBar();                       // Ventiltasten sofort aktualisieren
+
+  if (now - lastUi >= UI_PERIOD_MS) {
+    lastUi = now;
+    updateUI();
+  }
+
+  if (now - lastLog >= 1000) {
+    lastLog = now;
+    Sample b = store.get(CH_P1_BAR);
+    Sample v = store.get(CH_P1_VOLT);
+    Serial.printf("%s = %.3f (q=%d) | %s = %.3f | Ventil: %s\n",
+                  CH_NAMES[CH_P1_BAR], b.value, b.quality,
+                  CH_NAMES[CH_P1_VOLT], v.value,
+                  valveState == V_FILL ? "1 auf" : (valveState == V_VENT ? "2 auf" : "zu"));
+  }
+
+  delay(10);
+}
