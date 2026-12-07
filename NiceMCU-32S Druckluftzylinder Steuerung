@@ -12,7 +12,7 @@
   Architektur
    - DataStore : zentrale Datensammlung (thread-sicher). Sensoren SCHREIBEN,
                  Anzeige/Steuerung LESEN. Lesen entnimmt nichts -> beliebig viele Leser.
-   - taskSensor: Core 0, liest ADS1115 (Wire, IO21/22), glättet (EMA), schreibt in den DataStore
+   - taskSensor: Core 0, liest ADS1115 (Wire, IO21/22), glättet (gleitender Mittelwert), schreibt in den DataStore
    - taskControl: Core 0, einzige Stelle, die die Ventile schaltet (IO18 = Füllen, IO27 = Ablassen),
                  Verriegelung: nie beide offen. Handbetrieb hat Vorrang vor der Auto-Regelung.
    - loop()    : Core 1, Touch (Wire1, IO33/32) + Oberfläche, liest DataStore
@@ -90,7 +90,10 @@ const float SENSOR_PSI_MAX = 200.0f;
 const float V_BROKEN_LOW   = 0.30f;   // darunter: Kabelbruch / Sensor fehlt
 const float V_BROKEN_HIGH  = 4.80f;   // darüber: Kurzschluss gegen Versorgung
 const float PSI_TO_BAR     = 0.0689476f;
-const float EMA_ALPHA      = 0.2f;
+// Messrate und Glättung (gleitender Mittelwert über die letzten SMOOTH_SAMPLES Messungen)
+// Verzögerung durch die Glättung ≈ (SMOOTH_SAMPLES - 1) / 2 / SENSOR_RATE_HZ = 40 ms (vorher ~80 ms)
+#define SENSOR_RATE_HZ  50       // Messungen pro Sekunde
+#define SMOOTH_SAMPLES  5        // Anzahl Messungen im Mittelwert
 
 // ============================ Ventile ============================
 #define PIN_VALVE_IN   18   // Ventil 1: Druckluft in den Zylinder
@@ -100,9 +103,14 @@ const uint32_t VALVE_DEADTIME_MS = 5;   // Pause beim direkten Wechsel Füllen <
 
 // Automatische Regelung (Zweipunkt mit Pulsen), per Taste ein/aus
 #define AUTO_START     false      // Zustand nach dem Einschalten
-const float    AUTO_HYST_BAR   = 0.10f;   // Ablassen erst ab Sollwert + Hysterese
+// Einlass-Sperren (beide greifen bei Ist >= Soll und ohne gültige Sensordaten)
+const float    FILL_LOCK_RELEASE_BAR = 0.01f;  // harte Ventilsperre: frei ab Ist < Soll - 0,01 bar
+const float    FILL_BTN_RELEASE_BAR  = 0.15f;  // Handtaste Ventil 1: wieder aktiv ab Ist < Soll - 0,15 bar
+const float    AUTO_HYST_BAR   = 0.15f;   // Totband über dem Soll: erst ab Soll + 0,15 bar wird abgelassen
+const float    VALVE_FREQ_HZ   = 20.0f;   // Schaltfrequenz der Automatik
 const uint32_t AUTO_PULSE_MS   = 20;      // Ventil-Öffnungspuls
-const uint32_t AUTO_PAUSE_MS   = 100;     // Pause zum Nachmessen
+const uint32_t AUTO_PERIOD_MS  = (uint32_t)(1000.0f / VALVE_FREQ_HZ + 0.5f);   // 50 ms
+const uint32_t AUTO_PAUSE_MS   = AUTO_PERIOD_MS > AUTO_PULSE_MS ? AUTO_PERIOD_MS - AUTO_PULSE_MS : 0;
 
 // Entschärfen: Auslassventil offen, bis sich der Druck VENT_STABLE_MS lang
 // um nicht mehr als VENT_BAND_BAR ändert
@@ -126,7 +134,7 @@ const uint32_t SET_REPEAT_MS   = 60;      // Schrittabstand im Schnelllauf
 const uint32_t SET_TURBO_MS    = 3000;    // ab so langem Halten: Zehnerschritte
 
 // ============================ Timing ============================
-const uint32_t SENSOR_PERIOD_MS = 20;    // 50 Hz
+const uint32_t SENSOR_PERIOD_MS = 1000 / SENSOR_RATE_HZ;   // 20 ms bei 50 Hz
 const uint32_t UI_PERIOD_MS     = 100;   // max. 10 FPS (gezeichnet wird nur bei Änderung)
 const uint32_t VALVE_SHOW_MS    = 500;   // Ventiltaste bleibt nach einem Automatik-Puls so lange farbig
 const uint32_t DETAIL_PERIOD_MS = 500;   // PSI/V-Zeile nur 2x pro Sekunde aktualisieren
@@ -181,6 +189,7 @@ struct BarState {
   uint8_t valve;        // tatsächlicher Ventilzustand (ValveCmd)
   uint8_t manual;       // gedrückte Ventiltaste (ValveCmd)
   bool    vent;         // Entschärfen läuft
+  bool    fillBlocked;  // Handtaste Ventil 1 gesperrt
   bool    light;        // helles Theme
 };
 
@@ -334,6 +343,8 @@ volatile uint32_t lastVentMs = 0;          // letzte Bewegung Ventil 2
 volatile bool autoEnabled   = AUTO_START;  // automatische Regelung (UI schaltet, Task liest)
 volatile bool ventRequested = false;       // UI: Entschärfen starten / abbrechen
 volatile bool ventActive    = false;       // Task: Entschärfen läuft
+volatile bool fillLock      = true;        // Task: harte Einlass-Sperre (Hysterese 0,01 bar)
+volatile bool fillBtnLock   = true;        // Task: Handtaste Ventil 1 gesperrt (Hysterese 0,15 bar)
 
 // Soll-Druck (gehört der Oberfläche, wird in den DataStore geschrieben)
 int      setCbar      = SET_START_CBAR;
@@ -390,27 +401,40 @@ float psiFromVolt(float v) {
 // =================================================================
 //                       Task: Sensor (Core 0)
 // =================================================================
+// Gleitender Mittelwert über die letzten SMOOTH_SAMPLES Werte
+struct MovingAvg {
+  float buf[SMOOTH_SAMPLES];
+  int   count = 0, idx = 0;
+  float sum   = 0;
+  void  reset() { count = idx = 0; sum = 0; }
+  float add(float v) {
+    if (count == SMOOTH_SAMPLES) sum -= buf[idx];
+    else                         count++;
+    buf[idx] = v;
+    sum += v;
+    idx = (idx + 1) % SMOOTH_SAMPLES;
+    return sum / count;
+  }
+};
+
 void taskSensor(void*) {
-  float ema  = NAN;
-  float vEma = NAN;                             // geglättete Spannung (für die Anzeige)
+  MovingAvg avgPsi, avgVolt;
   TickType_t last = xTaskGetTickCount();
 
   for (;;) {
     float vAdc;
     if (adsReadVoltage(vAdc)) {
       float v = vAdc * DIVIDER_FACTOR;          // Spannung am Sensorausgang
-      vEma = isnan(vEma) ? v : (1.0f - EMA_ALPHA) * vEma + EMA_ALPHA * v;
-      store.publish(CH_P1_VOLT, vEma);
+      store.publish(CH_P1_VOLT, avgVolt.add(v));
 
       if (v < V_BROKEN_LOW || v > V_BROKEN_HIGH) {
         store.setQuality(CH_P1_PSI, Q_RANGE);
         store.setQuality(CH_P1_BAR, Q_RANGE);
-        ema = NAN;                              // Glättung neu starten
+        avgPsi.reset();                         // Glättung neu starten
       } else {
-        float psi = psiFromVolt(v);
-        ema = isnan(ema) ? psi : (1.0f - EMA_ALPHA) * ema + EMA_ALPHA * psi;
-        store.publish(CH_P1_PSI, ema);
-        store.publish(CH_P1_BAR, ema * PSI_TO_BAR);
+        float psi = avgPsi.add(psiFromVolt(v));
+        store.publish(CH_P1_PSI, psi);
+        store.publish(CH_P1_BAR, psi * PSI_TO_BAR);
       }
     } else {
       store.setQuality(CH_P1_VOLT, Q_I2C_ERR);
@@ -489,6 +513,7 @@ void taskControl(void*) {
   uint32_t ventRefMs   = 0;
   uint32_t ventStartMs = 0;
   int      lastAuto = -1, lastVent = -1;
+  bool     fillReached = false;   // Handfüllen hat den Soll-Druck erreicht
 
   for (;;) {
     uint32_t now = millis();
@@ -520,13 +545,40 @@ void taskControl(void*) {
       if (ventActive && now - ventStartMs >= VENT_MAX_MS) stopVent("Zeitlimit");
     }
 
-    // ---- Ventile: Hand > Entschärfen > Automatik ----
+    // ---- Einlass-Sperren: beide verriegeln bei Ist >= Soll oder ohne gültige Sensordaten ----
+    {
+      Sample p  = store.get(CH_P1_BAR);
+      Sample sp = store.get(CH_SET_BAR);
+      bool noData = !DataStore::isFresh(p, STALE_MS) || sp.quality != Q_OK;
+
+      // harte Ventilsperre: entriegelt schon bei Soll - 0,01 bar
+      if (noData || p.value >= sp.value)                       fillLock = true;
+      else if (p.value < sp.value - FILL_LOCK_RELEASE_BAR)     fillLock = false;
+
+      // Handtaste: erst bei Soll - 0,15 bar wieder aktiv
+      if (noData || p.value >= sp.value)                       fillBtnLock = true;
+      else if (p.value < sp.value - FILL_BTN_RELEASE_BAR)      fillBtnLock = false;
+    }
+
+    // ---- Handfüllen stoppt bei Sperre und bleibt zu, bis die Taste losgelassen wird ----
     ValveCmd m = manualCmd;
+    if (m == V_FILL) {
+      if (!fillReached && fillLock) {
+        fillReached = true;
+        Serial.println("Handfuellen gestoppt: Soll erreicht oder keine Sensordaten");
+      }
+    } else {
+      fillReached = false;
+    }
+
+    // ---- Ventile: Hand > Entschärfen > Automatik ----
     ValveCmd cmd;
-    if (m == V_VENT || (m == V_FILL && !ventActive)) cmd = m;
+    if (m == V_FILL && fillReached) cmd = V_CLOSED;
+    else if (m == V_VENT || (m == V_FILL && !ventActive)) cmd = m;
     else if (ventActive)  cmd = V_VENT;
     else if (autoEnabled) cmd = autoStep();
     else                  cmd = V_CLOSED;
+    if (cmd == V_FILL && fillLock) cmd = V_CLOSED;   // harte Sperre gilt für jeden Füllbefehl
     applyValves(cmd);
 
     // Zustände in die Datensammlung
@@ -771,6 +823,13 @@ void drawVentButton(Adafruit_GFX& g, int ox, int oy, bool on) {
   g.fillRect(cx - 13, cy + 12, 27, 3, c);                      // Nulllinie
 }
 
+// Info-Symbol: Kreis mit Fragezeichen
+void drawInfoIcon(Adafruit_GFX& g, int cx, int cy, uint16_t col) {
+  g.drawCircle(cx, cy, 17, col);
+  g.drawCircle(cx, cy, 16, col);
+  printCentered(g, "?", cx + 1, cy - 10, 3, col);   // Größe 3: 18 x 21 px Zeichen
+}
+
 uint16_t statusColor(uint8_t kind) {
   const Theme& t = theme();
   return kind == 0 ? t.ok : (kind == 1 ? t.warn : t.err);
@@ -787,15 +846,14 @@ void renderMain(Adafruit_GFX& g, int ox, int oy) {
   g.fillRect(ox, oy, SCREEN_W, BAR_H, t.bar);
 
   drawValveButton(g, ox, oy, btnV1, "1", barCur.valve == V_FILL,
-                  barCur.manual == V_VENT || barCur.vent, C_VALVE_IN);
+                  barCur.manual == V_VENT || barCur.vent || barCur.fillBlocked, C_VALVE_IN);
   drawValveButton(g, ox, oy, btnV2, "2", barCur.valve == V_VENT, barCur.manual == V_FILL, C_VALVE_OUT);
 
   drawIconButton(g, ox, oy, btnTheme);
   drawBulb(g, ox + btnTheme.x + btnTheme.w / 2, oy + btnTheme.y + btnTheme.h / 2, lightTheme);
 
   drawIconButton(g, ox, oy, btnQR);
-  drawQR(g, ox + btnQR.x + (btnQR.w - qrSize) / 2, oy + btnQR.y + (btnQR.h - qrSize) / 2,
-         1, t.icon, t.panel);
+  drawInfoIcon(g, ox + btnQR.x + btnQR.w / 2, oy + btnQR.y + btnQR.h / 2, t.icon);
 
   // Überschrift über die volle Breite
   g.fillRect(ox, oy + TITLE_Y, SCREEN_W, TITLE_H, t.header);
@@ -833,12 +891,17 @@ void renderQR(Adafruit_GFX& g, int ox, int oy) {
   g.setTextWrap(false);
   g.fillRect(ox, oy, SCREEN_W, SCREEN_H, t.bg);
 
+  // Überschrift
+  printCentered(g, "Video Anleitung", ox + SCREEN_W / 2, oy + 14, 2, t.fg);
+
   if (qrSize == 0) {
     printCentered(g, "QR-Fehler", ox + SCREEN_W / 2, oy + 120, 2, t.err);
   } else {
-    int scale = (SCREEN_W - 2 * 16) / qrSize;     // Ruhezone links/rechts
+    // QR-Code mittig zwischen Überschrift und Zurück-Taste
+    const int top = 38, bottom = btnBack.y - 8;
+    int scale = min((SCREEN_W - 2 * 16) / qrSize, (bottom - top) / qrSize);   // Ruhezone links/rechts
     int qrPx  = qrSize * scale;
-    drawQR(g, ox + (SCREEN_W - qrPx) / 2, oy + 24, scale, t.fg, t.bg);
+    drawQR(g, ox + (SCREEN_W - qrPx) / 2, oy + top + (bottom - top - qrPx) / 2, scale, t.fg, t.bg);
   }
 
   // Zurück-Taste
@@ -986,6 +1049,8 @@ void updateBar() {
   s.valve  = v;
   s.manual = manualCmd;
   s.vent   = ventActive || ventRequested;
+  // Gesperrt anzeigen, außer das Ventil wird gerade von Hand gehalten und ist offen
+  s.fillBlocked = fillBtnLock && !(manualCmd == V_FILL && valveState == V_FILL);
   s.light  = lightTheme;
 
   if (barValid && memcmp(&s, &barCur, sizeof(s)) == 0) return;
@@ -1055,7 +1120,8 @@ void handleTouch() {
 
       // Ventiltasten: Drücken und Halten öffnet das Ventil (nur auf dem Hauptbildschirm)
       if (currentScreen == SCREEN_MAIN && viewPos == 0) {
-        if (hitButton(btnV1, x, y, 3) && manualCmd != V_VENT && !ventActive && !ventRequested) {
+        if (hitButton(btnV1, x, y, 3) && manualCmd != V_VENT && !ventActive && !ventRequested &&
+            !fillBtnLock) {
           gesture = G_VALVE1;
           manualCmd = V_FILL;
           Serial.println("Ventil 1 manuell: auf");
@@ -1126,7 +1192,15 @@ void handleTouch() {
     uint32_t held = now - arrowStartMs;
     if (held >= SET_HOLD_MS && now - arrowLastMs >= SET_REPEAT_MS) {
       arrowLastMs = now;
-      changeSetpoint(arrowDir * (held >= SET_TURBO_MS ? 10 : 1));
+      if (held >= SET_TURBO_MS) {
+        // Höchste Geschwindigkeit: auf das nächste 0,1-bar-Raster springen,
+        // ab dann ändern sich nur Einer und erste Nachkommastelle (zweite bleibt 0)
+        int target = arrowDir > 0 ? (setCbar / 10 + 1) * 10
+                                  : ((setCbar + 9) / 10 - 1) * 10;
+        changeSetpoint(target - setCbar);
+      } else {
+        changeSetpoint(arrowDir);
+      }
     }
   }
 }
