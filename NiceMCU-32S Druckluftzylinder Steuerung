@@ -107,10 +107,12 @@ const uint32_t VALVE_DEADTIME_MS = 5;   // Pause beim direkten Wechsel Füllen <
 const float    FILL_LOCK_RELEASE_BAR = 0.01f;  // harte Ventilsperre: frei ab Ist < Soll - 0,01 bar
 const float    FILL_BTN_RELEASE_BAR  = 0.15f;  // Handtaste Ventil 1: wieder aktiv ab Ist < Soll - 0,15 bar
 const float    AUTO_HYST_BAR   = 0.15f;   // Totband über dem Soll: erst ab Soll + 0,15 bar wird abgelassen
-const float    VALVE_FREQ_HZ   = 20.0f;   // Schaltfrequenz der Automatik
-const uint32_t AUTO_PULSE_MS   = 20;      // Ventil-Öffnungspuls
-const uint32_t AUTO_PERIOD_MS  = (uint32_t)(1000.0f / VALVE_FREQ_HZ + 0.5f);   // 50 ms
-const uint32_t AUTO_PAUSE_MS   = AUTO_PERIOD_MS > AUTO_PULSE_MS ? AUTO_PERIOD_MS - AUTO_PULSE_MS : 0;
+// Ventiltakt der Automatik, synchron zur Messung: Puls direkt nach einem neuen Messwert.
+// VALVE_FREQ_HZ muss SENSOR_RATE_HZ oder ein ganzzahliger Teiler davon sein.
+// Festo MHJ10: max. 500 Hz, Einschaltzeit 1,3 ms -> Puls deutlich darüber wählen.
+#define VALVE_FREQ_HZ   SENSOR_RATE_HZ          // 50 Hz
+#define VALVE_DIVIDER   (SENSOR_RATE_HZ / VALVE_FREQ_HZ)
+const uint32_t AUTO_PULSE_US   = 3000;    // Öffnungspuls 3 ms (exakt per Mikrosekunden-Wartezeit)
 
 // Entschärfen: Auslassventil offen, bis sich der Druck VENT_STABLE_MS lang
 // um nicht mehr als VENT_BAND_BAR ändert
@@ -476,30 +478,32 @@ void applyValves(ValveCmd c) {
   store.publish(CH_VALVE_OUT, c == V_VENT ? 1.0f : 0.0f);
 }
 
-// Zweipunktregelung mit kurzen Pulsen (wie im Jetson-Code)
-ValveCmd autoStep() {
-  static ValveCmd pulse = V_CLOSED;
-  static uint32_t t0 = 0;
-  uint32_t now = millis();
+// Zweipunktregelung: ein kurzer Puls pro neuem Messwert (Takt = Messfrequenz)
+static_assert(VALVE_FREQ_HZ <= SENSOR_RATE_HZ && SENSOR_RATE_HZ % VALVE_FREQ_HZ == 0,
+              "VALVE_FREQ_HZ muss ein ganzzahliger Teiler von SENSOR_RATE_HZ sein");
+static_assert(AUTO_PULSE_US < 1000000UL / VALVE_FREQ_HZ, "Puls muss kürzer als der Ventiltakt sein");
 
-  if (pulse != V_CLOSED) {                       // Puls läuft
-    if (now - t0 < AUTO_PULSE_MS) return pulse;
-    pulse = V_CLOSED;
-    t0 = now;
-    return V_CLOSED;
-  }
-  if (now - t0 < AUTO_PAUSE_MS) return V_CLOSED; // Pause zum Nachmessen
+void autoPulse() {
+  static uint32_t lastCount = 0;
+  static uint32_t div = 0;
 
   Sample p = store.get(CH_P1_BAR);
+  if (p.count == lastCount) return;              // noch kein neuer Messwert
+  lastCount = p.count;
+  if (++div < VALVE_DIVIDER) return;             // nur jeden n-ten Messwert
+  div = 0;
+
   Sample s = store.get(CH_SET_BAR);
-  if (!DataStore::isFresh(p, STALE_MS) || s.quality != Q_OK) return V_CLOSED;   // keine Daten -> zu
+  if (!DataStore::isFresh(p, STALE_MS) || s.quality != Q_OK) return;   // keine Daten -> zu
 
-  if (p.value < s.value)                       pulse = V_FILL;
-  else if (p.value >= s.value + AUTO_HYST_BAR) pulse = V_VENT;
-  else return V_CLOSED;
+  ValveCmd c;
+  if (p.value < s.value && !fillLock)          c = V_FILL;
+  else if (p.value >= s.value + AUTO_HYST_BAR) c = V_VENT;
+  else return;
 
-  t0 = now;
-  return pulse;
+  applyValves(c);
+  delayMicroseconds(AUTO_PULSE_US);              // exakte Pulslänge
+  applyValves(V_CLOSED);
 }
 
 void stopVent(const char* why) {
@@ -576,16 +580,18 @@ void taskControl(void*) {
     if (m == V_FILL && fillReached) cmd = V_CLOSED;
     else if (m == V_VENT || (m == V_FILL && !ventActive)) cmd = m;
     else if (ventActive)  cmd = V_VENT;
-    else if (autoEnabled) cmd = autoStep();
-    else                  cmd = V_CLOSED;
+    else                  cmd = V_CLOSED;          // Automatik pulst separat (autoPulse)
     if (cmd == V_FILL && fillLock) cmd = V_CLOSED;   // harte Sperre gilt für jeden Füllbefehl
     applyValves(cmd);
+
+    bool autoMode = autoEnabled && m == V_CLOSED && !ventActive;
+    if (autoMode) autoPulse();
 
     // Zustände in die Datensammlung
     if ((int)autoEnabled != lastAuto) { lastAuto = autoEnabled; store.publish(CH_AUTO, lastAuto); }
     if ((int)ventActive  != lastVent) { lastVent = ventActive;  store.publish(CH_VENT, lastVent); }
 
-    vTaskDelay(pdMS_TO_TICKS(5));
+    vTaskDelay(1);                                 // 1 ms: neuer Messwert wird sofort erkannt
   }
 }
 
